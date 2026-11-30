@@ -20,9 +20,13 @@ const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 const NOTIFY_FILE = path.join(DATA_DIR, 'notify.json');
 
 let evaluatePreTradeClearance = () => ({ approved: true, judicialScore: 85, verdict: 'BERAAT', reason: '' });
+let runCourtSession = () => {};
+let resetCourtSession = () => {};
 try {
   const judgeMod = require('./quant_lab/judge_audit');
   evaluatePreTradeClearance = judgeMod.evaluatePreTradeClearance;
+  if (typeof judgeMod.runCourtSession === 'function') runCourtSession = judgeMod.runCourtSession;
+  if (typeof judgeMod.resetCourtSession === 'function') resetCourtSession = judgeMod.resetCourtSession;
 } catch (e) {}
 
 // --- EKRAN 1 BİREBİR AYARLARI (MARSCOIN V10.0 TURBO — HER 10DK YUVARLANAN 15M TARAMA · BB 2.0R + EMA20 REDDİ 2.0R + BALİNA · 16 SLOT) ---
@@ -374,9 +378,10 @@ function loadSettings() {
       (clean.slPct === 0.90 && clean.tp1Pct === 0.75 && clean.moonPct === 2.80) ||
       (clean.slPct === 0.80 && (clean.tp1Pct === 0.48 || clean.tp1Pct === 0.90 || clean.tp1Pct === 1.20 || clean.tp1Pct === 1.60));
     if (isOldLegacy) {
+      clean.maxSlots = 16;
       clean.leverage = 15;
-      clean.riskPct = 7.5;
-      clean.marginPerTrade = 20;
+      clean.riskPct = 1.8;
+      clean.marginPerTrade = 6;
       clean.slPct = 1.50;
       clean.bePct = 1.50;
       clean.tp1Pct = 1.80;
@@ -549,8 +554,8 @@ function formatWaEngine(radarTag, strategy) {
   const tag = String(radarTag || '');
   if (strategy === 'BB_MR' || tag.includes('BB DÖNÜŞ')) return '🧲 BB Dönüş 2R';
   if (strategy === 'EMA_REJ' || tag.includes('EMA20 REDDİ')) return '📐 EMA20 Reddi 2R';
-  if (strategy === 'SCOUT_S' || tag.includes('TREND SCOUT')) return '🎯 Trend Scout 10m';
-  if (strategy === 'SCOUT_L' || tag.includes('BULL SCOUT')) return '🟢 Bull Scout 10m';
+  if (strategy === 'SCOUT_S' || tag.includes('TREND SCOUT')) return '🎯 Trend Scout 15m';
+  if (strategy === 'SCOUT_L' || tag.includes('BULL SCOUT')) return '🟢 Bull Scout 15m';
   if (strategy === 'HDIST' || tag.includes('GİZLİ DAĞITIM')) return '🕵️ Gizli Dağıtım';
   if (strategy === 'DON_S' || tag.includes('DONCHIAN')) return '📉 Donchian Kırılım';
   if (tag.includes('1S') || tag.includes('1H')) return '⏱️ 1S Balina';
@@ -729,9 +734,15 @@ function initStorage() {
   loadSettings();
   loadWhatsAppConfig();
   try {
+    let savedStateBalanceLoaded = false;
     if (fs.existsSync(STATE_FILE)) {
       const saved = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-      balance = (saved.balance !== undefined && !isNaN(saved.balance)) ? saved.balance : CONFIG.initialBalance;
+      if (saved.balance !== undefined && !isNaN(saved.balance)) {
+        balance = saved.balance;
+        savedStateBalanceLoaded = true;
+      } else {
+        balance = CONFIG.initialBalance;
+      }
       activePositions = saved.activePositions || [];
       coinCooldowns = saved.coinCooldowns || {};
       coinLossCount = saved.coinLossCount || {};
@@ -745,7 +756,8 @@ function initStorage() {
     if (fs.existsSync(HISTORY_FILE)) {
       history = JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf8'));
       if (!Array.isArray(history)) history = [];
-      if (history.length > 0) {
+      // 500 işlem sınırına ulaşmadıysa bakiyeyi geçmişten kesin eşitle; 500+ işlemde saved.balance'ı koru!
+      if (history.length > 0 && (history.length < 500 || !savedStateBalanceLoaded)) {
         const totalPnl = history.reduce((acc, h) => acc + (h.pnl || 0), 0);
         const activeTpPnl = Array.isArray(activePositions) ? activePositions.reduce((acc, p) => acc + (p.tp1Pnl || 0) + (p.tp2Pnl || 0), 0) : 0;
         balance = CONFIG.initialBalance + totalPnl + activeTpPnl;
@@ -756,6 +768,7 @@ function initStorage() {
       balance = CONFIG.initialBalance;
     }
     rebuildCoinLossHistory();
+    try { runCourtSession(); } catch (e) {}
     rewriteCsvFile();
   } catch (err) {
     addLog(`Dosya okuma: ${err.message}`, 'WARN');
@@ -788,17 +801,33 @@ function rebuildCoinLossHistory() {
 const SHADOW_FILE = path.join(DATA_DIR, 'shadow_signals.json');
 let shadowSignals = [];
 const shadowDedupMap = new Map();
+let shadowSaveTimer = null;
 try {
   if (fs.existsSync(SHADOW_FILE)) {
     const rawShadow = JSON.parse(fs.readFileSync(SHADOW_FILE, 'utf8'));
-    if (Array.isArray(rawShadow)) shadowSignals = rawShadow.slice(0, 1000);
+    if (Array.isArray(rawShadow)) shadowSignals = rawShadow.slice(0, 400);
   }
 } catch (e) {}
 
 function saveShadowSignals() {
+  if (shadowSaveTimer) return;
+  shadowSaveTimer = setTimeout(() => {
+    shadowSaveTimer = null;
+    try {
+      fs.writeFile(SHADOW_FILE, JSON.stringify(shadowSignals.slice(0, 400)), 'utf8', () => {});
+    } catch (e) {}
+  }, 15000);
+}
+
+async function getLatestFuturesPrice(sym) {
   try {
-    fs.writeFileSync(SHADOW_FILE, JSON.stringify(shadowSignals.slice(0, 1000), null, 2), 'utf8');
+    const allPrices = await fetchBinance('/fapi/v1/ticker/price');
+    if (Array.isArray(allPrices)) {
+      const hit = allPrices.find(r => r && r.symbol === sym && r.price);
+      if (hit) return parseFloat(hit.price);
+    }
   } catch (e) {}
+  return null;
 }
 
 function recordShadowSignal(info) {
@@ -809,6 +838,11 @@ function recordShadowSignal(info) {
     const dedupMs = String(info.stage).startsWith('RADAR_') ? 15 * 60000 : 180000;
     if (info.stage !== 'TAKEN' && (now - lastSeen) < dedupMs) return;
     shadowDedupMap.set(dedupKey, now);
+    if (shadowDedupMap.size > 500) {
+      for (const [k, ts] of shadowDedupMap.entries()) {
+        if ((now - ts) > 30 * 60000) shadowDedupMap.delete(k);
+      }
+    }
 
     const rec = {
       id: (shadowSignals.length > 0 ? Math.max(...shadowSignals.map(s => s.id || 0)) : 0) + 1,
@@ -832,15 +866,17 @@ function recordShadowSignal(info) {
       cp15m: null
     };
     shadowSignals.unshift(rec);
-    if (shadowSignals.length > 1000) shadowSignals.pop();
+    if (shadowSignals.length > 400) shadowSignals.pop();
     saveShadowSignals();
 
+    const capturedEpoch = resetEpoch;
     for (const cp of [{ key: 'cp1m', min: 1 }, { key: 'cp3m', min: 3 }, { key: 'cp5m', min: 5 }, { key: 'cp15m', min: 15 }]) {
       setTimeout(async () => {
+        if (resetEpoch !== capturedEpoch) return;
         try {
-          const pData = await fetchBinance(`/fapi/v1/ticker/price?symbol=${rec.symbol}`);
-          if (pData && pData.price && rec.entryPrice > 0) {
-            const curP = parseFloat(pData.price);
+          const curP = await getLatestFuturesPrice(rec.symbol);
+          if (resetEpoch !== capturedEpoch) return;
+          if (curP > 0 && rec.entryPrice > 0) {
             const move = rec.side === 'LONG'
               ? ((curP - rec.entryPrice) / rec.entryPrice) * 100
               : ((rec.entryPrice - curP) / rec.entryPrice) * 100;
@@ -2934,28 +2970,7 @@ function analyzeCoinForReplay(sym, k, meta, btcRegime, cutoffTs, mode) {
     }
   }
 
-  // ⏱️ 1 SAATLİK BALİNA KIRILIMI (BTC 15dk BULL/BEAR rejimiyle hizalı)
-  const k1h = aggregate15mTo1h(k);
-  for (let j = 55; j < k1h.length; j++) {
-    const lastTs15 = k1h[j].lastTs15;
-    const idx15 = k1h[j].lastIdx15;
-    if (lastTs15 < cutoffTs || idx15 >= n - 1) continue;
-    if (seenEventKey.has(lastTs15)) continue;
-    const btcReg = btcRegime.byTs.get(lastTs15);
-    if (btcRegime.byTs.size > 0 && (!btcReg || btcReg === 'CHOP')) continue;
-    const takerFast1h = k1h[j].q > 0 ? (k1h[j].tb / k1h[j].q) * 100 : 50;
-    if (takerFast1h > 40 && takerFast1h < 60) continue;
-    const sig1h = evaluateWhaleSpike1h(k1h, j);
-    if (sig1h && sig1h.approved) {
-      const btcBelow100_1h = btcRegime.byBelow100 ? (btcRegime.byBelow100.get(lastTs15) !== false) : true;
-      if (btcReg && ((sig1h.side === 'LONG' && btcReg !== 'BULL') || (sig1h.side === 'SHORT' && (btcReg !== 'BEAR' || !btcBelow100_1h)))) continue;
-      if (Number(meta.vol24M) < 10) continue;
-      seenEventKey.add(lastTs15);
-      const btc15m = btcRegime.byMove ? (btcRegime.byMove.get(lastTs15) || 0) : 0;
-      const ev = emitEvent({ ...sig1h, timeframe: '1H' }, idx15, btcReg || 'CHOP', btc15m, true, '-');
-      if (ev) events.push(ev);
-    }
-  }
+  // V11.0 True-15m Pro: Canlı botla %100 parite için yalnızca 4 aktif 15m motor (BB_MR, WHALE_15M, EMA_REJ, SCOUT_S) çalıştırılır (1H Balina kapalı).
 
   return { coinStat, events };
 }
@@ -3290,7 +3305,12 @@ async function runHistoricalReplay(hours = 72, maxCoins = 120, opts = {}) {
             if (openSlots[j].exitTs <= evEntryTs) { settleSlot(openSlots[j]); openSlots.splice(j, 1); }
             else j++;
           }
-          if (openSlots.length >= replaySlots) continue;
+          const curDdReplay = peak > 0 ? ((peak - bal) / peak) : 0;
+          const severeReplay = bal < 35 || curDdReplay >= 0.25;
+          const profitGuardReplay = !severeReplay && curDdReplay >= 0.18;
+          const liveSlotsReplay = severeReplay ? Math.min(replaySlots, 10) : (profitGuardReplay ? Math.min(replaySlots, 12) : replaySlots);
+          const circMultReplay = severeReplay ? 0.50 : 1.0;
+          if (openSlots.length >= liveSlotsReplay) continue;
           if (openSlots.some(pSlot => pSlot.symbol === ev.symbol)) continue;
           if (openSlots.filter(pSlot => pSlot.side === ev.side).length >= maxSameSide) continue;
           if (ev.engine === 'EMA_REJ' && openSlots.filter(pSlot => pSlot.engine === 'EMA_REJ').length >= maxRejSlots) continue;
@@ -3309,9 +3329,7 @@ async function runHistoricalReplay(hours = 72, maxCoins = 120, opts = {}) {
           const slPctEst = ev.slPct;
           const sessionMult = getSessionRiskMult(evEntryTs);
           if (sessionMult <= 0) continue;
-          const curDdReplay = peak > 0 ? ((peak - bal) / peak) : 0;
-          const circMultReplay = curDdReplay >= 0.25 ? 0.50 : 1.0;
-          // V11.0 True-15m Pro: Gerçek orantılı eşit risk + -%25 DD devre kesici!
+          // V11.0 True-15m Pro: Gerçek orantılı eşit risk + -%25 DD devre kesici (slot + risk canlıyla birebir)!
           const rawRiskUsd = Math.max(0.35, bal * (replayRiskPct / 100) * (ev.riskMult || 1.0) * sessionMult * circMultReplay);
           const reqNominal = rawRiskUsd / ((slPctEst + 0.09) / 100);
           const reqMargin = reqNominal / replayLev;
@@ -3423,8 +3441,8 @@ async function runHistoricalReplay(hours = 72, maxCoins = 120, opts = {}) {
         '1H': '⏱️ 1S Balina',
         'BB': '🧲 BB Dönüş 2R',
         'REJ': '📐 EMA20 Reddi 2R',
-        'SCT': '🎯 Trend Scout 10m',
-        'SCTL': '🟢 Bull Scout 10m',
+        'SCT': '🎯 Trend Scout 15m',
+        'SCTL': '🟢 Bull Scout 15m',
         'DON': '📉 Donchian Kırılım',
         'PIYASA': '⚡ Piyasa İvme (Pas)',
         'RSI_D': '📉 Aşırı RSI (Pas)'
@@ -3670,6 +3688,7 @@ function startReplayJob(hours = 168, scope = 'liquid', mode = 'portfolio', force
 
 // 2. CANLI TARAMA (350+ KOİN BALİNA & MOONSHOT AVCISI)
 let lastScanHeartbeat = 0;
+const barScanState = new Map();
 async function scanLoop() {
   if (isScanRunning || !isBotActive) return;
   isScanRunning = true;
@@ -3709,13 +3728,13 @@ async function scanLoop() {
       return;
     }
 
-    // 🛡️ SERBEST MARJİN / SERMAYE KONTROLÜ: Açık pozisyonlar ve yeni işlem için yeterli kasa yoksa bekle
+    // 🛡️ SERBEST MARJİN / SERMAYE KONTROLÜ: Açık pozisyonlar ve yeni işlem için yeterli kasa yoksa bekle (açılış eşiği $1.50 ile birebir!)
     const usedMargin = activePositions.reduce((acc, p) => acc + (p.margin || 0), 0);
-    const freeMargin = balance - usedMargin;
-    const minEntryMargin = 4.0;
+    const freeMargin = Math.max(0, (balance * 0.92) - usedMargin);
+    const minEntryMargin = 1.50;
     if (freeMargin < minEntryMargin || balance < minEntryMargin) {
       if (Date.now() - lastScanHeartbeat > 60000) {
-        addLog(`⚠️ Yetersiz Serbest Teminat: Kasa $${balance.toFixed(2)} (Serbest: $${freeMargin.toFixed(2)}) < $${minEntryMargin.toFixed(2)}. Yeni işlem açılmıyor.`, 'WARN');
+        addLog(`⚠️ Yetersiz Serbest Teminat: Kasa $${balance.toFixed(2)} (Serbest %92: $${freeMargin.toFixed(2)}) < $${minEntryMargin.toFixed(2)}. Yeni işlem açılmıyor.`, 'WARN');
       }
       return;
     }
@@ -3817,6 +3836,11 @@ async function scanLoop() {
     }
 
     if (!global.whaleEvaluatedCandles) global.whaleEvaluatedCandles = new Map();
+    if (global.whaleEvaluatedCandles.size > 600) {
+      for (const [kSym, kTs] of global.whaleEvaluatedCandles.entries()) {
+        if (kTs !== expectedClosed15mTs) global.whaleEvaluatedCandles.delete(kSym);
+      }
+    }
 
     // 🛡️ HER GERÇEK 15M KAPANIŞTAN HEMEN SONRA (:00/:15/:30/:45 + 4sn..240sn) TARA & HER KOİNİ O 15M MUMDA YALNIZCA 1 KEZ DEĞERLENDİR!
     if (secIn15mNow < 4 || secIn15mNow > 240) {
@@ -4127,8 +4151,8 @@ async function scanLoop() {
           convictionScore: sig.isAux ? 85 : 95,
           convictionLabel: isBbSig ? '🧲 BB DÖNÜŞ 2R'
             : (isRejSig ? '📐 EMA20 REDDİ 2R'
-            : (isSctSig ? '🎯 TREND SCOUT 10m'
-            : (isSctLSig ? '🟢 BULL SCOUT 10m'
+            : (isSctSig ? '🎯 TREND SCOUT 15m'
+            : (isSctLSig ? '🟢 BULL SCOUT 15m'
             : (isHdSig ? '🕵️ GİZLİ DAĞITIM'
             : (isDonSig ? '📉 DONCHIAN KIRILIM'
             : (is1hSig ? (side === 'LONG' ? '🐋 BALİNA 1S ROKET' : '🐋 BALİNA 1S ŞELALE')
@@ -4182,10 +4206,17 @@ async function scanLoop() {
       const maxSameSide = curMaxS >= 14 ? Math.min(12, curMaxS - 4) : (curMaxS >= 6 ? (curMaxS - 2) : (curMaxS >= 4 ? 3 : curMaxS));
       const maxRejSlots = Math.max(2, Math.min(7, Math.floor(curMaxS * 0.45)));
       const maxScoutSlots = Math.max(1, Math.min(3, Math.floor(curMaxS * 0.25)));
-      const coreInScan = scanEntryCandidates.filter(c => !isScoutStrat(c.position.strategy)).length;
-      const scoutTargetThisScan = activePositions.length < 3 ? 1 : 0;
-      let scoutOpenedThisScan = 0;
-      let whaleOpenedThisScan = 0;
+      // 🛡️ Bar-içi limit sayaçları expectedClosed15mTs mumuna bağlıdır: 5sn'lik tekrar turlarında SIFIRLANMAZ!
+      let barState = barScanState.get(expectedClosed15mTs);
+      if (!barState) {
+        barState = { coreSeen: 0, scoutOpened: 0, whaleOpened: 0 };
+        barScanState.set(expectedClosed15mTs, barState);
+        if (barScanState.size > 12) {
+          const oldestBarKey = barScanState.keys().next().value;
+          if (oldestBarKey !== undefined) barScanState.delete(oldestBarKey);
+        }
+      }
+      barState.coreSeen += scanEntryCandidates.filter(c => !isScoutStrat(c.position.strategy)).length;
       let activeLongCount = activePositions.filter(p => p.side === 'LONG').length;
       let activeShortCount = activePositions.filter(p => p.side === 'SHORT').length;
       const room = CONFIG.maxSlots - activePositions.length;
@@ -4196,24 +4227,31 @@ async function scanLoop() {
         if (pick.side === 'LONG' && activeLongCount >= maxSameSide) continue;
         if (pick.side === 'SHORT' && activeShortCount >= maxSameSide) continue;
         if (pick.position.strategy === 'EMA_REJ' && activeRejCount >= maxRejSlots) continue;
-        if (pick.position.strategy === 'WHALE_15M' && whaleOpenedThisScan >= 3) continue;
+        if (pick.position.strategy === 'WHALE_15M' && barState.whaleOpened >= 3) continue;
         if (isScoutStrat(pick.position.strategy)) {
-          if (scoutTargetThisScan <= 0 || activeScoutCount >= maxScoutSlots) continue;
-          if ((coreInScan + scoutOpenedThisScan) >= scoutTargetThisScan) continue;
+          const scoutTargetThisBar = activePositions.length < 3 ? 1 : 0;
+          if (scoutTargetThisBar <= 0 || activeScoutCount >= maxScoutSlots) continue;
+          if ((barState.coreSeen + barState.scoutOpened) >= scoutTargetThisBar) continue;
         }
         if (pick.isAux && activeAuxCount >= maxAuxSlots) continue;
         const curFree = Math.max(0, Number(((balance * 0.92) - bookedMargin).toFixed(2)));
         let finalMargin = Math.min(pick.tradeMargin, curFree);
         if (finalMargin < 1.50) continue;
-        pick.tradeMargin = Number(finalMargin.toFixed(2));
+        finalMargin = Number(finalMargin.toFixed(2));
+        if (finalMargin < pick.tradeMargin) {
+          const adjRiskUsd = Number((finalMargin * pick.position.leverage * ((pick.tradeSlPct + 0.09) / 100)).toFixed(2));
+          pick.radarTag = pick.radarTag.replace(/Risk: ~\$[\d\.]+/, `Risk: ~$${adjRiskUsd.toFixed(2)}`);
+          pick.position.radarTag = pick.radarTag;
+        }
+        pick.tradeMargin = finalMargin;
         pick.position.margin = pick.tradeMargin;
         pick.position.initialMargin = pick.tradeMargin;
         taken.add(pick.sym);
         if (pick.side === 'LONG') activeLongCount++; else activeShortCount++;
         if (pick.isAux) activeAuxCount++;
         if (pick.position.strategy === 'EMA_REJ') activeRejCount++;
-        if (pick.position.strategy === 'WHALE_15M') whaleOpenedThisScan++;
-        if (isScoutStrat(pick.position.strategy)) { activeScoutCount++; scoutOpenedThisScan++; }
+        if (pick.position.strategy === 'WHALE_15M') barState.whaleOpened++;
+        if (isScoutStrat(pick.position.strategy)) { activeScoutCount++; barState.scoutOpened++; }
         bookedMargin += pick.tradeMargin;
         activePositions.push(pick.position);
         activeSyms.add(pick.sym);
@@ -4227,6 +4265,10 @@ async function scanLoop() {
           entryPrice: pick.position.entryPrice,
           entryTime: pick.position.entryTime,
           slPct: pick.tradeSlPct,
+          exitMode: pick.position.exitMode || 'RUNNER',
+          maxTradeMin: pick.position.maxTradeMin || 360,
+          beLocked: false,
+          tp1Taken: false,
           linkId: pick.position.id,
           stopPrice: pick.side === 'LONG'
             ? pick.position.entryPrice * (1 + pick.tradeSlPct / 100)
@@ -4236,7 +4278,7 @@ async function scanLoop() {
           leverage: pick.position.leverage,
           mfe: 0
         });
-        if (randomOpen.length > 20) randomOpen.shift();
+        if (randomOpen.length > 32) randomOpen.shift();
         const isFixedOpen = pick.position.exitMode === 'FIXED_TP';
         const moonR = isFixedOpen
           ? `${(Number(pick.position.tpMult) || 2.0).toFixed(1)}R Limit-TP`
@@ -4274,13 +4316,26 @@ async function fastRiskLoop() {
       ...randomOpen.map(s => s.symbol)
     ])];
     const priceMap = {};
+    const symSet = new Set(symbols);
 
-    await Promise.all(symbols.map(async sym => {
-      const pData = await fetchBinance(`/fapi/v1/ticker/price?symbol=${sym}`);
-      if (pData && pData.price) {
-        priceMap[sym] = parseFloat(pData.price);
+    // 🚀 TEK TOPLU FİYAT İSTEĞİ (Weight=2): 16 slotta 30 tekil istek yerine saniyede 1 çağrı — 429/418 ban koruması!
+    const allPrices = await fetchBinance('/fapi/v1/ticker/price');
+    if (Array.isArray(allPrices) && allPrices.length > 0) {
+      for (const row of allPrices) {
+        if (row && symSet.has(row.symbol) && row.price) {
+          priceMap[row.symbol] = parseFloat(row.price);
+        }
       }
-    }));
+    }
+    const missingSyms = symbols.filter(sym => !(priceMap[sym] > 0));
+    if (missingSyms.length > 0 && missingSyms.length <= 6) {
+      await Promise.all(missingSyms.map(async sym => {
+        const pData = await fetchBinance(`/fapi/v1/ticker/price?symbol=${sym}`);
+        if (pData && pData.price) {
+          priceMap[sym] = parseFloat(pData.price);
+        }
+      }));
+    }
 
     if (Object.keys(priceMap).length === 0) return;
 
@@ -4513,24 +4568,48 @@ function settleRandomShadows(priceMap) {
     const move = long ? ((px - s.entryPrice) / s.entryPrice) * 100 : ((s.entryPrice - px) / s.entryPrice) * 100;
     s.mfe = Math.max(s.mfe || 0, move);
     const dur = (now - s.entryTime) / 60000;
-    const slPct = Number(s.slPct) || 0.8;
-    const stopPrice = Number(s.stopPrice) > 0
-      ? Number(s.stopPrice)
-      : (long ? s.entryPrice * (1 - slPct / 100) : s.entryPrice * (1 + slPct / 100));
+    const slPct = Math.max(0.75, Number(s.slPct) || 1.5);
+    if (!(Number(s.stopPrice) > 0)) {
+      s.stopPrice = long ? s.entryPrice * (1 - slPct / 100) : s.entryPrice * (1 + slPct / 100);
+    }
+    const isFixed = s.exitMode === 'FIXED_TP';
+    const lockSpot = (pct) => long ? s.entryPrice * (1 + pct / 100) : s.entryPrice * (1 - pct / 100);
+    const tighten = (pct) => {
+      const ns = lockSpot(pct);
+      if ((long && ns > s.stopPrice) || (!long && ns < s.stopPrice)) s.stopPrice = ns;
+    };
+    if (!isFixed) {
+      const beMult = long ? 1.00 : 0;
+      const trailStart = slPct * (long ? 1.30 : 1.25);
+      const trailGap = (long && s.mfe >= slPct * 3.00)
+        ? (slPct * 0.60)
+        : ((!long && s.mfe >= slPct * 2.20) ? (slPct * 0.50) : (slPct * (long ? 0.65 : 0.55)));
+      if (beMult > 0 && !s.beLocked && s.mfe >= slPct * beMult && move > 0.20) {
+        tighten(0.15);
+        s.beLocked = true;
+      }
+      if (s.mfe >= trailStart) {
+        tighten(s.mfe - trailGap);
+        s.tp1Taken = true;
+        s.beLocked = true;
+      }
+    }
+    const stopPrice = Number(s.stopPrice);
     const stopHit = long ? px <= stopPrice : px >= stopPrice;
+    const tpGoal = Number(s.tpPct) || (slPct * (isFixed ? 2.0 : (long ? 5.0 : 3.8)));
+    const maxHold = Number(s.maxTradeMin) || Number(CONFIG.maxTradeMin) || 360;
     let why = null;
     let bookMove = move;
     if (stopHit) {
-      why = 'stop';
+      why = s.tp1Taken ? 'trail' : (s.beLocked ? 'be' : 'stop');
       const fill = long ? stopPrice * (1 - 0.0002) : stopPrice * (1 + 0.0002);
       bookMove = long
         ? ((fill - s.entryPrice) / s.entryPrice) * 100
         : ((s.entryPrice - fill) / s.entryPrice) * 100;
-    } else if (move >= (s.tpPct || 1.6)) why = 'tp';
-    else if (dur >= 45 && (s.mfe || 0) < slPct * 0.5) why = 'flat';
-    else if (dur >= (Number(CONFIG.maxTradeMin) || 60)) why = 'sure';
+    } else if (move >= tpGoal) why = 'tp';
+    else if (dur >= maxHold) why = 'sure';
     if (!why) { still.push(s); continue; }
-    const nominal = (s.margin || 30) * (s.leverage || 5);
+    const nominal = (s.margin || 6) * (s.leverage || 15);
     const fee = nominal * ((Number(CONFIG.makerRate) || 0.0002) + (why === 'tp' ? (Number(CONFIG.makerRate) || 0.0002) : CONFIG.feeRate));
     const pnl = nominal * (bookMove / 100) - fee;
     randomClosed.unshift({ symbol: s.symbol, side: s.side, pnl, why, move: bookMove, linkId: s.linkId || null });
@@ -4693,6 +4772,8 @@ function closeTrade(pos, exitReason) {
   try {
     fs.writeFileSync(HISTORY_FILE, JSON.stringify(history.slice(0, 500), null, 2), 'utf8');
   } catch (e) {}
+  try { runCourtSession(); } catch (e) {}
+  applyCircuitBreaker();
 
   // İşlem 15 dakikadan erken kapansa bile 1, 3, 5 ve 15. dakikadaki fiyat hareketini ölçüp CSV'ye işle!
   schedulePostTradeTelemetry(tradeRecord, pos.entryTime || (now - durMin * 60000));
@@ -4757,10 +4838,11 @@ function formatSignalCompact(rTag) {
   const full = rTag;
 
   let ratio = '';
-  const ratioMatch = rTag.match(/%([\d\.]+)\s*(Alıcı|Satıcı)/i);
+  const ratioMatch = rTag.match(/(?:(Alıcı|Satıcı)\s*%([\d\.]+)|%([\d\.]+)\s*(Alıcı|Satıcı))/i);
   if (ratioMatch) {
-    const rNum = Math.round(parseFloat(ratioMatch[1]));
-    ratio = `%${rNum} ${ratioMatch[2] === 'Alıcı' ? 'Alıcı' : 'Satıcı'}`;
+    const dirWord = ratioMatch[1] || ratioMatch[4];
+    const rNum = Math.round(parseFloat(ratioMatch[2] || ratioMatch[3]));
+    ratio = `%${rNum} ${/^alıcı$/i.test(dirWord) ? 'Alıcı' : 'Satıcı'}`;
   }
 
   let label = '';
@@ -4818,8 +4900,11 @@ function formatExitReasonCompact(reason) {
   } else if (reason.includes('Başabaş') || reason.includes('$0.00 Risk')) {
     short = '🛡️ Başabaş';
     badgeClass = 'badge-exit-be';
-  } else if (reason.includes('BB DÖNÜŞ HEDEFİ') || reason.includes('kâr alındı')) {
-    short = '🎯 BB Hedef TP';
+  } else if (reason.includes('EMA20 REDDİ') && reason.includes('kâr alındı')) {
+    short = '🎯 EMA20 2R TP';
+    badgeClass = 'badge-exit-tp';
+  } else if (reason.includes('BB DÖNÜŞ') || reason.includes('kâr alındı')) {
+    short = '🎯 BB 2R TP';
     badgeClass = 'badge-exit-tp';
   } else if (reason.includes('MOONSHOT ALINDI') || reason.includes('VUR-KAÇ HEDEFİ')) {
     short = '🎯 Moonshot TP';
@@ -5534,11 +5619,11 @@ function serveDashboardHtml() {
         <div class="param-grid-2x2">
           <div class="param-card">
             <div class="param-header"><span>MAX İŞLEM</span><span>BTC yönü</span></div>
-            <div class="param-input-wrap"><input type="number" id="inpSlots" min="1" max="12" value="${CONFIG.maxSlots}"><span class="param-unit">adet</span></div>
+            <div class="param-input-wrap"><input type="number" id="inpSlots" min="1" max="20" value="${CONFIG.maxSlots}"><span class="param-unit">adet</span></div>
           </div>
           <div class="param-card" title="Limitsiz bileşik kasa riski (%1–%10): Bakiye büyüdükçe işlem boyutu otomatik katlanır">
-            <div class="param-header"><span>İŞLEM RİSKİ</span><span id="stRiskUsd">~$${(parseFloat(stats.balance || 100) * ((Number(CONFIG.riskPct) || 6.0) / 100)).toFixed(2)}</span></div>
-            <div class="param-input-wrap"><input type="number" id="inpRiskPct" step="0.5" min="1" max="10" value="${CONFIG.riskPct}"><span class="param-unit">%</span></div>
+            <div class="param-header"><span>İŞLEM RİSKİ</span><span id="stRiskUsd">~$${(parseFloat(stats.balance || 100) * ((Number(CONFIG.riskPct) || 1.8) / 100)).toFixed(2)}</span></div>
+            <div class="param-input-wrap"><input type="number" id="inpRiskPct" step="0.1" min="1" max="10" value="${CONFIG.riskPct}"><span class="param-unit">%</span></div>
           </div>
           <div class="param-card">
             <div class="param-header"><span>KALDIRAÇ</span><span>sınır</span></div>
@@ -5690,7 +5775,7 @@ function serveDashboardHtml() {
         <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:10px;">
           <div>
             <h2 style="margin:0; color:#38bdf8;">⏪ GEÇMİŞ REPLAY & EXCEL AKTARICI (CANLI PORTFÖY · LONG vs SHORT)</h2>
-            <div style="font-size:12px; color:var(--muted); margin-top:4px;">Varsayılan olarak canlı botun <b>${CONFIG.maxSlots} slotlu bileşik portföy</b> performansını (<b>≥$5M likit koinler · V10.0 Turbo</b>) tarar; istersen <b>Tüm Binance (~488 koin)</b> üzerinde <b>Bot Girenler vs Pas Geçilenler · LONG vs SHORT</b> karşılaştırmasını yapıp <b>Excel (CSV)</b>'e aktarır.</div>
+            <div style="font-size:12px; color:var(--muted); margin-top:4px;">Varsayılan olarak canlı botun <b>${CONFIG.maxSlots} slotlu bileşik portföy</b> performansını (<b>≥$5M likit koinler · V11.0 True-15m Pro</b>) tarar; istersen <b>Tüm Binance (~488 koin)</b> üzerinde <b>Bot Girenler vs Pas Geçilenler · LONG vs SHORT</b> karşılaştırmasını yapıp <b>Excel (CSV)</b>'e aktarır.</div>
           </div>
           <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
             <select id="selReplayHours" style="background:var(--panel2); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-weight:800; font-size:11.5px;">
@@ -5702,7 +5787,7 @@ function serveDashboardHtml() {
               <option value="720">Son 30 Gün (720s)</option>
             </select>
             <select id="selReplayScope" style="background:var(--panel2); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-weight:800; font-size:11.5px;">
-              <option value="liquid" selected>🔥 Canlı Likit (≥$5M · V10.0 Turbo)</option>
+              <option value="liquid" selected>🔥 Canlı Likit (≥$5M · V11.0 True-15m)</option>
               <option value="all">🌐 Tüm Binance (~488 Koin)</option>
             </select>
             <select id="selReplayMode" style="background:var(--panel2); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-weight:800; font-size:11.5px;">
@@ -5854,9 +5939,11 @@ function serveDashboardHtml() {
           var sCls = t.side === 'LONG' ? 'badge-side-long' : 'badge-side-short';
           var tfTag = t.tf === '1H' ? ' <span style="font-size:9px;padding:1px 4px;border-radius:4px;background:rgba(124,58,237,0.16);color:var(--purple);font-weight:800;">1S</span>'
             : (t.tf === 'BB' ? ' <span style="font-size:9px;padding:1px 4px;border-radius:4px;background:rgba(245,158,11,0.18);color:var(--amber);font-weight:800;">BB</span>'
+            : (t.tf === 'REJ' ? ' <span style="font-size:9px;padding:1px 4px;border-radius:4px;background:rgba(14,165,233,0.18);color:#38bdf8;font-weight:800;">EMA20</span>'
+            : (t.tf === 'SCT' ? ' <span style="font-size:9px;padding:1px 4px;border-radius:4px;background:rgba(168,85,247,0.18);color:#c084fc;font-weight:800;">SCOUT</span>'
             : (t.tf === 'PIYASA' ? ' <span style="font-size:9px;padding:1px 4px;border-radius:4px;background:rgba(56,189,248,0.16);color:#38bdf8;font-weight:800;">PİYASA</span>'
             : (t.tf === 'RSI_D' ? ' <span style="font-size:9px;padding:1px 4px;border-radius:4px;background:rgba(236,72,153,0.16);color:#ec4899;font-weight:800;">RSI</span>'
-            : ' <span style="font-size:9px;padding:1px 4px;border-radius:4px;background:rgba(34,197,94,0.16);color:var(--green);font-weight:800;">15dk</span>')));
+            : ' <span style="font-size:9px;padding:1px 4px;border-radius:4px;background:rgba(34,197,94,0.16);color:var(--green);font-weight:800;">15dk</span>')))));
           var botBadge = t.botApproved
             ? '<span style="font-size:9px;padding:1px 5px;border-radius:4px;background:rgba(34,197,94,0.16);color:var(--green);font-weight:800;">BOT GİRER</span>'
             : '<span style="font-size:9px;padding:1px 5px;border-radius:4px;background:rgba(148,163,184,0.18);color:var(--muted);font-weight:700;">PAS</span>';
@@ -6122,10 +6209,11 @@ function serveDashboardHtml() {
       const full = rTag;
 
       let ratio = '';
-      const ratioMatch = rTag.match(/%([\d\.]+)\s*(Alıcı|Satıcı)/i);
+      const ratioMatch = rTag.match(/(?:(Alıcı|Satıcı)\\s*%([\\d\\.]+)|%([\\d\\.]+)\\s*(Alıcı|Satıcı))/i);
       if (ratioMatch) {
-        const rNum = Math.round(parseFloat(ratioMatch[1]));
-        ratio = '%' + rNum + ' ' + (ratioMatch[2] === 'Alıcı' ? 'Alıcı' : 'Satıcı');
+        const dirWord = ratioMatch[1] || ratioMatch[4];
+        const rNum = Math.round(parseFloat(ratioMatch[2] || ratioMatch[3]));
+        ratio = '%' + rNum + ' ' + (/^alıcı$/i.test(dirWord) ? 'Alıcı' : 'Satıcı');
       }
 
       let label = '';
@@ -6142,10 +6230,10 @@ function serveDashboardHtml() {
       } else if (rTag.includes('BULL SCOUT')) {
         label = '🟢 BULL SCOUT';
         badgeClass = 'badge-sig-bull';
-      } else if (rTag.includes('BALİNA BOĞA')) {
+      } else if (rTag.includes('BALİNA BOĞA') || rTag.includes('BALİNA LONG') || rTag.includes('BALİNA 1S LONG')) {
         label = '🐋 BALİNA BOĞA';
         badgeClass = 'badge-sig-bull';
-      } else if (rTag.includes('BALİNA AYI')) {
+      } else if (rTag.includes('BALİNA AYI') || rTag.includes('BALİNA SHORT') || rTag.includes('BALİNA 1S SHORT')) {
         label = '🐋 BALİNA AYI';
         badgeClass = 'badge-sig-bear';
       } else if (rTag.includes('GÜÇLÜ BOĞA')) {
@@ -6161,7 +6249,7 @@ function serveDashboardHtml() {
         label = '🔴 AYI';
         badgeClass = 'badge-sig-bear';
       } else {
-        label = rTag.replace(/[\[\]]/g, '').split('|')[0].trim().slice(0, 16);
+        label = rTag.replace(/[\\[\\]]/g, '').split('|')[0].trim().slice(0, 16);
       }
 
       const shortText = ratio ? (label + ' (' + ratio + ')') : label;
@@ -6180,8 +6268,11 @@ function serveDashboardHtml() {
       } else if (reason.includes('Başabaş') || reason.includes('$0.00 Risk')) {
         short = '🛡️ Başabaş';
         badgeClass = 'badge-exit-be';
-      } else if (reason.includes('BB DÖNÜŞ HEDEFİ') || reason.includes('kâr alındı')) {
-    short = '🎯 BB Hedef TP';
+      } else if (reason.includes('EMA20 REDDİ') && reason.includes('kâr alındı')) {
+    short = '🎯 EMA20 2R TP';
+    badgeClass = 'badge-exit-tp';
+  } else if (reason.includes('BB DÖNÜŞ') || reason.includes('kâr alındı')) {
+    short = '🎯 BB 2R TP';
     badgeClass = 'badge-exit-tp';
   } else if (reason.includes('MOONSHOT ALINDI') || reason.includes('VUR-KAÇ HEDEFİ')) {
         short = '🎯 Moonshot TP';
@@ -6251,7 +6342,7 @@ function serveDashboardHtml() {
         document.getElementById("stBalance").innerText = '$' + data.stats.balance;
         const riskUsdEl = document.getElementById("stRiskUsd");
         if (riskUsdEl) {
-          const rPctNow = (data.settings && data.settings.riskPct) ? parseFloat(data.settings.riskPct) : 6.0;
+          const rPctNow = (data.settings && data.settings.riskPct) ? parseFloat(data.settings.riskPct) : 1.8;
           riskUsdEl.innerText = '~$' + (parseFloat(data.stats.balance || 100) * (rPctNow / 100)).toFixed(2);
         }
         const pnlEl = document.getElementById("stPnl");
@@ -7289,6 +7380,9 @@ const server = http.createServer(async (req, res) => {
       const body = await parseJsonBody(req);
       if (body && Array.isArray(body.history)) {
         history = body.history;
+        if (Array.isArray(body.activePositions)) {
+          activePositions = body.activePositions.slice(0, CONFIG.maxSlots);
+        }
         if (body.balance && !isNaN(body.balance)) {
           balance = parseFloat(body.balance);
         } else {
@@ -7302,9 +7396,11 @@ const server = http.createServer(async (req, res) => {
         try {
           fs.writeFileSync(HISTORY_FILE, JSON.stringify(history.slice(0, 500), null, 2), 'utf8');
         } catch(e) {}
-        addLog(`📂 Yedek Dosyası Yüklendi: $${balance.toFixed(2)} Bakiye, ${history.length} Adet İşlem!`, 'RESTORE');
+        try { runCourtSession(); } catch (e) {}
+        applyCircuitBreaker();
+        addLog(`📂 Yedek Dosyası Yüklendi: $${balance.toFixed(2)} Bakiye, ${history.length} İşlem, ${activePositions.length} Açık Pozisyon!`, 'RESTORE');
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, restored: history.length, balance }));
+        res.end(JSON.stringify({ ok: true, restored: history.length, restoredPositions: activePositions.length, balance }));
         return;
       }
       res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -7357,10 +7453,12 @@ const server = http.createServer(async (req, res) => {
     randomOpen = [];
     randomClosed = [];
     dayBanLogged.clear();
+    barScanState.clear();
+    shadowDedupMap.clear();
     if (global.whaleEvaluatedCandles) global.whaleEvaluatedCandles.clear();
     DYNAMIC.mode = 'MARSCOIN_15M_WHALE';
     DYNAMIC.vol3hMin = 0.8;
-    DYNAMIC.candidateSlice = 200;
+    DYNAMIC.candidateSlice = 220;
     circuitOn = false;
     isBotActive = true;
     CONFIG.maxSlots = userRisk.maxSlots;
@@ -7369,6 +7467,7 @@ const server = http.createServer(async (req, res) => {
       fs.writeFileSync(HISTORY_FILE, '[]', 'utf8');
       rewriteCsvFile();
     } catch (e) {}
+    try { resetCourtSession(); } catch (e) {}
     persistState();
     addLog(`🧹 Bakiye $${balance.toFixed(2)} olarak ve işlem geçmişi tamamen sıfırlandı.`, 'RESET');
     res.writeHead(200, { 'Content-Type': 'application/json' });

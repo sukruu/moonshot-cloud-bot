@@ -121,8 +121,8 @@ class JudicialAuditCourt {
           offenses.push(`Yetersiz Satıcı Baskısı (%${(100 - taker).toFixed(1)})`);
         }
 
-        // Trend Kusuru (BB_MR / EMA_REJ / HDIST ters dönüş stratejileri ralli tepesinde short açtığı için muaf tutulur!)
-        const isBbStrategy = String(t.strategy || '').includes('BB_MR') || String(t.strategy || '').includes('EMA_REJ') || String(t.strategy || '').includes('HDIST') || String(t.radarTag || '').includes('BB DÖNÜŞ') || String(t.radarTag || '').includes('EMA20 REDDİ');
+        // Trend Kusuru (BB_MR / EMA_REJ / SCOUT_S / HDIST kısa stratejileri ralli sonrası dönüş/kırılım aradığı için muaf tutulur!)
+        const isBbStrategy = String(t.strategy || '').includes('BB_MR') || String(t.strategy || '').includes('EMA_REJ') || String(t.strategy || '').includes('SCOUT_S') || String(t.strategy || '').includes('HDIST') || String(t.radarTag || '').includes('BB DÖNÜŞ') || String(t.radarTag || '').includes('EMA20 REDDİ') || String(t.radarTag || '').includes('TREND SCOUT');
         if (side === 'LONG' && chg24 < -8.0) {
           score -= 20;
           offenses.push(`Piyasa Nizamına Aykırı (Günlük Çöküşte Long: %${chg24})`);
@@ -305,6 +305,19 @@ class JudicialAuditCourt {
     };
   }
 
+  resetCourtSession() {
+    this.auditTrail = [];
+    this.probationList = {};
+    this.stats = {
+      totalTrials: 0,
+      convictions: 0,
+      acquittals: 0,
+      averageJudicialScore: null,
+      lastAuditAt: new Date().toISOString()
+    };
+    this.saveAuditTrail();
+  }
+
   getJudgeDossier() {
     const activeBans = Object.keys(this.probationList).filter(s => this.probationList[s].bannedUntil > Date.now());
     return {
@@ -323,6 +336,7 @@ const courtInstance = new JudicialAuditCourt();
 module.exports = {
   evaluatePreTradeClearance: (sym, side, info) => courtInstance.evaluatePreTradeClearance(sym, side, info),
   runCourtSession: () => courtInstance.runCourtSession(),
+  resetCourtSession: () => courtInstance.resetCourtSession(),
   getJudgeDossier: () => courtInstance.getJudgeDossier()
 };
 
