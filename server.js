@@ -29,12 +29,12 @@ try {
   if (typeof judgeMod.resetCourtSession === 'function') resetCourtSession = judgeMod.resetCourtSession;
 } catch (e) {}
 
-// --- EKRAN 1 BİREBİR AYARLARI (MARSCOIN V11.2 SHIELD-15M PRO — GERÇEK BİNANCE 15M · REJİM HİZALI BB/SCOUT · GECE %20 · RİSK %1.4) ---
+// --- EKRAN 1 BİREBİR AYARLARI (MARSCOIN V11.3 SHIELD-15M PRO — GERÇEK BİNANCE 15M · REJİM HİZALI BB[4/MUM]/SCOUT · GECE %20 · RİSK %1.6) ---
 let CONFIG = {
   initialBalance: 100.0,     // Bakiye 100 Dolar
   marginPerTrade: 6.0,       // Referans teminat (16 slota göre otomatik bileşik ölçeklenir)
-  riskPct: 1.4,              // V11.2 Dengeli/Düşük-DD bileşik işlem riski (%1.4 · 62g DD %45 · 10g DD %29)
-  riskPerTradeUsd: 1.40,     // Referans dolar riski
+  riskPct: 1.6,              // V11.3 Dengeli büyüme bileşik işlem riski (%1.6 · BB max 4/mum 8 slot · 62g $483)
+  riskPerTradeUsd: 1.60,     // Referans dolar riski
   leverage: 15,              // 15x kaldıraç
   maxSlots: 16,              // Max 16 pozisyon (aynı yön max 12 · EMA_REJ max 7 · 15dk soğuma!)
   slPct: 1.50,               // Baz stop (15dk ATR x 1.50 ile %0.85 - %2.80 arası otomatik esner)
@@ -125,7 +125,7 @@ function engineSnapshot() {
       entry: 'V11.3 Shield-15m Pro · Gerçek 15m (:00/:15/:30/:45) · BB(Boğa·4/mum) + Balina + REJ + Scout(Ayı) · 16 Slot',
       book: 'defter fiyatı',
       judge: 'açık',
-      flow: 'V11.3 Rejim & Yığılma Kalkanı (Eşit Risk %1.4 · BB max 4/mum 8 slot · Gece 00-05 %20 · -%25 DD Devre Kesici)',
+      flow: 'V11.3 Rejim & Yığılma Kalkanı (Eşit Risk %1.6 · BB max 4/mum 8 slot · Gece 00-05 %20 · -%25 DD Devre Kesici)',
       freqai: 'kapalı',
       funding: 'kapalı',
       team: 'kapalı'
@@ -380,7 +380,7 @@ function loadSettings() {
     if (isOldLegacy) {
       clean.maxSlots = 16;
       clean.leverage = 15;
-      clean.riskPct = 1.4;
+      clean.riskPct = 1.6;
       clean.marginPerTrade = 6;
       clean.slPct = 1.50;
       clean.bePct = 1.50;
@@ -3039,7 +3039,7 @@ async function runHistoricalReplay(hours = 72, maxCoins = 120, opts = {}) {
   const cClamped = scope === 'all'
     ? 600
     : Math.max(15, Math.min(200, Math.round(Number(maxCoins) || (hClamped > 240 ? 110 : 170))));
-  const replayRiskPct = Math.max(1.0, Math.min(10.0, Number(CONFIG.riskPct) || 1.4));
+  const replayRiskPct = Math.max(1.0, Math.min(10.0, Number(CONFIG.riskPct) || 1.6));
   const replayLev = Math.max(5, Math.min(40, Number(CONFIG.leverage) || 15));
   const replaySlots = Math.max(1, Math.min(20, Number(userRisk.maxSlots) || Number(CONFIG.maxSlots) || 16));
   const fixedRiskUsd = 10.0;
@@ -4010,7 +4010,7 @@ async function scanLoop() {
 
         // 🚀 V10.4 EQUAL-RISK PRO: Gerçek orantılı risk ($1.50 / $4.00 taban hatası kaldırıldı · her SL aynı $ riski alır!)
         const tradeSlPct = Number((sig.slPctOverride || Math.max(1.00, Math.min(2.80, sig.atr15 * 1.50))).toFixed(2));
-        const cfgRiskPct = Math.max(1.0, Math.min(10.0, Number(CONFIG.riskPct) || 1.4));
+        const cfgRiskPct = Math.max(1.0, Math.min(10.0, Number(CONFIG.riskPct) || 1.6));
         const sessionRiskMult = getSessionRiskMult(now);
         if (sessionRiskMult <= 0) continue;
         const engineRiskMult = (Number(sig.riskMult) || 1.0) * sessionRiskMult;
@@ -5631,7 +5631,7 @@ function serveDashboardHtml() {
             <div class="param-input-wrap"><input type="number" id="inpSlots" min="1" max="20" value="${CONFIG.maxSlots}"><span class="param-unit">adet</span></div>
           </div>
           <div class="param-card" title="Limitsiz bileşik kasa riski (%1–%10): Bakiye büyüdükçe işlem boyutu otomatik katlanır">
-            <div class="param-header"><span>İŞLEM RİSKİ</span><span id="stRiskUsd">~$${(parseFloat(stats.balance || 100) * ((Number(CONFIG.riskPct) || 1.4) / 100)).toFixed(2)}</span></div>
+            <div class="param-header"><span>İŞLEM RİSKİ</span><span id="stRiskUsd">~$${(parseFloat(stats.balance || 100) * ((Number(CONFIG.riskPct) || 1.6) / 100)).toFixed(2)}</span></div>
             <div class="param-input-wrap"><input type="number" id="inpRiskPct" step="0.1" min="1" max="10" value="${CONFIG.riskPct}"><span class="param-unit">%</span></div>
           </div>
           <div class="param-card">
@@ -5648,7 +5648,7 @@ function serveDashboardHtml() {
         <div class="sidebar-plan-card">
           <div class="sidebar-plan-row">⏱️ <b>Saf Binance 15m (:00/:15/:30/:45):</b> Sıfır ara mum gürültüsü · Toplu fiyat ban koruması · <b>%100 Replay paritesi</b>.</div>
           <div class="sidebar-plan-row">🐋 <b>Rejim Hizalı Motorlar:</b> <b>BB 2R (Boğa · max 4/mum · 8 slot)</b> · <b>Balina 15m (L/S · max 3/mum)</b> · <b>EMA20 Reddi 2R (%75)</b> · <b>Scout (Ayı)</b>.</div>
-          <div class="sidebar-plan-row">🛡️ <b>Düşük-DD Risk Kalkanı:</b> <b>%1.4 Bileşik Risk</b> · <b>Gece 00-05 TR %20</b> · <b>-%25 DD Devre Kesici</b>.</div>
+          <div class="sidebar-plan-row">🛡️ <b>Düşük-DD Risk Kalkanı:</b> <b>%1.6 Bileşik Risk</b> · <b>Gece 00-05 TR %20</b> · <b>-%25 DD Devre Kesici</b>.</div>
         </div>
 
         <details id="waDetails" style="margin-top:8px; background:var(--panel2); border:1px solid var(--border); border-radius:8px; padding:7px 9px;">
@@ -6351,7 +6351,7 @@ function serveDashboardHtml() {
         document.getElementById("stBalance").innerText = '$' + data.stats.balance;
         const riskUsdEl = document.getElementById("stRiskUsd");
         if (riskUsdEl) {
-          const rPctNow = (data.settings && data.settings.riskPct) ? parseFloat(data.settings.riskPct) : 1.4;
+          const rPctNow = (data.settings && data.settings.riskPct) ? parseFloat(data.settings.riskPct) : 1.6;
           riskUsdEl.innerText = '~$' + (parseFloat(data.stats.balance || 100) * (rPctNow / 100)).toFixed(2);
         }
         const pnlEl = document.getElementById("stPnl");
