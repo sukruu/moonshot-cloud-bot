@@ -29,11 +29,11 @@ try {
   if (typeof judgeMod.resetCourtSession === 'function') resetCourtSession = judgeMod.resetCourtSession;
 } catch (e) {}
 
-// --- EKRAN 1 BİREBİR AYARLARI (MARSCOIN V11.5 SHIELD-15M PRO — GERÇEK BİNANCE 15M · REJ CHOP/BOĞA-24S KALKANI · NO-BE RUNNER · GECE %20 · RİSK %1.4) ---
+// --- EKRAN 1 BİREBİR AYARLARI (MARSCOIN V11.6 SHIELD-15M PRO — GERÇEK BİNANCE 15M · 2.2R TP · 60DK ZARAR SOĞUMA · BTC 15M/24S KALKANI · NO-BE RUNNER · GİST BULUT YEDEK) ---
 let CONFIG = {
   initialBalance: 100.0,     // Bakiye 100 Dolar
   marginPerTrade: 6.0,       // Referans teminat (16 slota göre otomatik bileşik ölçeklenir)
-  riskPct: 1.4,              // V11.5 Dengeli/Düşük-DD bileşik işlem riski (%1.4 · BTC 15m/24s kalkanı + NO-BE Runner + BB 4/mum 8 slot)
+  riskPct: 1.4,              // V11.6 Dengeli/Düşük-DD bileşik işlem riski (%1.4 · 2.2R TP + 60dk zarar soğuma + BTC 15m/24s kalkanı + NO-BE Runner)
   riskPerTradeUsd: 1.40,     // Referans dolar riski
   leverage: 15,              // 15x kaldıraç
   maxSlots: 16,              // Max 16 pozisyon (aynı yön max 12 · EMA_REJ max 7 · 15dk soğuma!)
@@ -122,10 +122,10 @@ function engineSnapshot() {
     userSlots: userRisk.maxSlots,
     userMargin: userRisk.marginPerTrade,
     gates: {
-      entry: 'V11.5 Shield-15m Pro · Gerçek 15m (:00/:15/:30/:45) · BB(Boğa) + Balina(No-BE) + REJ(No-Chop/24s<2%) + Scout(Ayı)',
+      entry: 'V11.6 Shield-15m Pro · Gerçek 15m · BB/REJ 2.2R + Balina(No-BE) + Scout(Ayı<E100·24s<0%) · 60dk Soğuma',
       book: 'defter fiyatı',
       judge: 'açık',
-      flow: 'V11.5 Rejim + BTC 15m/24s Kalkanı (Risk %1.4 · Balina L/S No-BE · REJ Chop/Boğa-24s Engel · Gece %20 · -%25 DD)',
+      flow: 'V11.6 Rejim + BTC 15m/24s Kalkanı (Risk %1.4 · 2.2R TP · 60dk Zarar Soğuma · Gece %20 · -%25 DD · Gist Yedek)',
       freqai: 'kapalı',
       funding: 'kapalı',
       team: 'kapalı'
@@ -889,6 +889,185 @@ function recordShadowSignal(info) {
   } catch (e) {}
 }
 
+// ☁️ V11.6 OTOMATİK BULUT KALICILIK KASASI (GitHub Gist — Render Restart/Deploy'da Sıfır Veri Kaybı!)
+const cloudVaultState = {
+  lastPushAt: 0,
+  lastPullAt: 0,
+  lastError: null,
+  pushCount: 0,
+  inFlight: false,
+  pending: false,
+  pendingForceEmpty: false,
+  bootRestoring: false,
+  dirty: false,
+  timer: null
+};
+
+function getCloudVaultConfig() {
+  const token = String(process.env.GITHUB_TOKEN || process.env.GIST_TOKEN || '').trim();
+  const gistId = String(process.env.BACKUP_GIST_ID || process.env.GIST_ID || '').trim();
+  const file = String(process.env.BACKUP_GIST_FILE || 'moonshot_state.json').trim() || 'moonshot_state.json';
+  return { enabled: Boolean(token && gistId), token, gistId, file };
+}
+
+function getCloudVaultPublicState() {
+  const cfg = getCloudVaultConfig();
+  return {
+    enabled: cfg.enabled,
+    gistIdShort: cfg.gistId ? (cfg.gistId.length > 10 ? cfg.gistId.slice(0, 6) + '…' + cfg.gistId.slice(-4) : cfg.gistId) : null,
+    file: cfg.file,
+    lastPushAt: cloudVaultState.lastPushAt,
+    lastPullAt: cloudVaultState.lastPullAt,
+    lastError: cloudVaultState.lastError,
+    pushCount: cloudVaultState.pushCount,
+    inFlight: cloudVaultState.inFlight
+  };
+}
+
+function buildCloudBackupPayload() {
+  return {
+    appName: "Moonshot 7/24 Cloud Bot",
+    version: "V11.6",
+    savedAt: Date.now(),
+    exportDate: new Date().toISOString(),
+    balance,
+    initialBalance: CONFIG.initialBalance,
+    resetEpoch,
+    config: CONFIG,
+    activePositions,
+    coinCooldowns,
+    coinLossCount,
+    history: history.slice(0, 500)
+  };
+}
+
+async function pushToCloudVault(forceEmpty = false) {
+  const cfg = getCloudVaultConfig();
+  if (!cfg.enabled || cloudVaultState.bootRestoring) return { ok: false, skipped: true };
+  const isEmptyFresh = history.length === 0 && activePositions.length === 0 && Math.abs(balance - (CONFIG.initialBalance || 100)) < 0.01;
+  if (isEmptyFresh && !forceEmpty) return { ok: false, skipped: true, reason: 'empty_guard' };
+  if (cloudVaultState.inFlight) {
+    cloudVaultState.pending = true;
+    if (forceEmpty) cloudVaultState.pendingForceEmpty = true;
+    return { ok: true, queued: true };
+  }
+  cloudVaultState.inFlight = true;
+  cloudVaultState.pending = false;
+  cloudVaultState.pendingForceEmpty = false;
+  try {
+    const payload = buildCloudBackupPayload();
+    const resp = await fetch(`https://api.github.com/gists/${encodeURIComponent(cfg.gistId)}`, {
+      method: 'PATCH',
+      headers: {
+        'Authorization': `Bearer ${cfg.token}`,
+        'Accept': 'application/vnd.github+json',
+        'User-Agent': 'Moonshot-Cloud-Bot/V11.6',
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ files: { [cfg.file]: { content: JSON.stringify(payload) } } })
+    });
+    if (!resp.ok) {
+      const errTxt = (await resp.text().catch(() => '')).slice(0, 140);
+      throw new Error(`HTTP ${resp.status}${errTxt ? ': ' + errTxt : ''}`);
+    }
+    cloudVaultState.lastPushAt = Date.now();
+    cloudVaultState.lastError = null;
+    cloudVaultState.pushCount++;
+    cloudVaultState.dirty = false;
+    return { ok: true, savedAt: payload.savedAt, balance: payload.balance, trades: payload.history.length, positions: payload.activePositions.length };
+  } catch (err) {
+    cloudVaultState.lastError = err && err.message ? err.message : String(err);
+    return { ok: false, error: cloudVaultState.lastError };
+  } finally {
+    cloudVaultState.inFlight = false;
+    if (cloudVaultState.pending) {
+      const fe = cloudVaultState.pendingForceEmpty;
+      cloudVaultState.pending = false;
+      cloudVaultState.pendingForceEmpty = false;
+      setTimeout(() => { pushToCloudVault(fe).catch(() => {}); }, 2000);
+    }
+  }
+}
+
+function scheduleCloudBackup(immediate = false, forceEmpty = false) {
+  const cfg = getCloudVaultConfig();
+  if (!cfg.enabled || cloudVaultState.bootRestoring) return;
+  cloudVaultState.dirty = true;
+  if (forceEmpty) cloudVaultState.pendingForceEmpty = true;
+  if (cloudVaultState.timer) {
+    if (!immediate) return;
+    clearTimeout(cloudVaultState.timer);
+    cloudVaultState.timer = null;
+  }
+  const sinceLast = Date.now() - (cloudVaultState.lastPushAt || 0);
+  const delayMs = immediate ? 1500 : Math.max(2000, 15000 - sinceLast);
+  cloudVaultState.timer = setTimeout(() => {
+    cloudVaultState.timer = null;
+    const fe = forceEmpty || cloudVaultState.pendingForceEmpty;
+    cloudVaultState.pendingForceEmpty = false;
+    pushToCloudVault(fe).catch(() => {});
+  }, delayMs);
+}
+
+async function restoreFromCloudVault() {
+  const cfg = getCloudVaultConfig();
+  if (!cfg.enabled) return { ok: false, skipped: true, reason: 'not_configured' };
+  if (history.length > 0 || activePositions.length > 0) return { ok: false, skipped: true, reason: 'local_state_present' };
+  cloudVaultState.bootRestoring = true;
+  try {
+    const resp = await fetch(`https://api.github.com/gists/${encodeURIComponent(cfg.gistId)}`, {
+      method: 'GET',
+      headers: {
+        'Authorization': `Bearer ${cfg.token}`,
+        'Accept': 'application/vnd.github+json',
+        'User-Agent': 'Moonshot-Cloud-Bot/V11.6'
+      }
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const gist = await resp.json();
+    const fObj = gist && gist.files && (gist.files[cfg.file] || Object.values(gist.files)[0]);
+    if (!fObj) throw new Error('Gist dosyası bulunamadı');
+    let rawContent = fObj.content || '';
+    if (fObj.truncated && fObj.raw_url) {
+      const rawResp = await fetch(fObj.raw_url, { headers: { 'Authorization': `Bearer ${cfg.token}`, 'User-Agent': 'Moonshot-Cloud-Bot/V11.6' } });
+      if (rawResp.ok) rawContent = await rawResp.text();
+    }
+    const body = JSON.parse(rawContent);
+    if (!body || !Array.isArray(body.history)) throw new Error('Geçersiz bulut yedek formatı');
+    history = body.history.slice(0, 500);
+    activePositions = Array.isArray(body.activePositions) ? body.activePositions.slice(0, CONFIG.maxSlots) : [];
+    coinCooldowns = (body.coinCooldowns && typeof body.coinCooldowns === 'object') ? body.coinCooldowns : {};
+    coinLossCount = (body.coinLossCount && typeof body.coinLossCount === 'object') ? body.coinLossCount : {};
+    if (body.resetEpoch) resetEpoch = body.resetEpoch;
+    if (body.initialBalance && !isNaN(body.initialBalance)) CONFIG.initialBalance = parseFloat(body.initialBalance);
+    if (body.balance !== undefined && !isNaN(body.balance)) {
+      balance = parseFloat(body.balance);
+    } else if (history.length > 0) {
+      const totalPnl = history.reduce((acc, h) => acc + (h.pnl || 0), 0);
+      const activeTpPnl = activePositions.reduce((acc, p) => acc + (p.tp1Pnl || 0) + (p.tp2Pnl || 0), 0);
+      balance = CONFIG.initialBalance + totalPnl + activeTpPnl;
+    }
+    rebuildCoinLossHistory();
+    try { fs.writeFileSync(HISTORY_FILE, JSON.stringify(history.slice(0, 500), null, 2), 'utf8'); } catch (e) {}
+    rewriteCsvFile();
+    try {
+      fs.writeFileSync(STATE_FILE, JSON.stringify({ balance, activePositions, coinCooldowns, coinLossCount, resetEpoch, savedAt: Date.now() }, null, 2), 'utf8');
+    } catch (e) {}
+    try { runCourtSession(); } catch (e) {}
+    applyCircuitBreaker();
+    cloudVaultState.lastPullAt = Date.now();
+    cloudVaultState.lastError = null;
+    addLog(`☁️ [BULUT YEDEK KURTARILDI]: $${balance.toFixed(2)} Bakiye · ${history.length} İşlem · ${activePositions.length} Açık Pozisyon otomatik yüklendi!`, 'RESTORE');
+    return { ok: true, balance, restored: history.length, restoredPositions: activePositions.length };
+  } catch (err) {
+    cloudVaultState.lastError = err && err.message ? err.message : String(err);
+    addLog(`⚠️ [BULUT YEDEK OKUMA]: ${cloudVaultState.lastError}`, 'WARN');
+    return { ok: false, error: cloudVaultState.lastError };
+  } finally {
+    cloudVaultState.bootRestoring = false;
+  }
+}
+
 function persistState() {
   try {
     fs.writeFileSync(STATE_FILE, JSON.stringify({
@@ -900,6 +1079,7 @@ function persistState() {
       savedAt: Date.now()
     }, null, 2), 'utf8');
   } catch (e) {}
+  scheduleCloudBackup(false);
 }
 
 function getPeakBalance() {
@@ -2050,7 +2230,7 @@ function evaluateBbSnapback15m(k, idx, btcReg, btc15m = 0) {
   const open1h = parseFloat(k[idx - 4][1]) || o;
   const open3h = parseFloat(k[idx - 12][1]) || o;
   const slPct = Number(Math.max(0.90, Math.min(2.50, atr15 * 1.50)).toFixed(2));
-  const tpMult = 2.00;
+  const tpMult = 2.20;
   const tpPctOverride = Number((slPct * tpMult).toFixed(2));
 
   return {
@@ -2127,7 +2307,7 @@ function evaluateEmaRejection15m(k, idx, btc15m = 0) {
   const open3h = parseFloat(k[idx - 12][1]) || o;
   const open4h = parseFloat(k[idx - 16][1]) || o;
   const slPct = Number(Math.max(0.90, Math.min(1.95, atr15 * 1.50)).toFixed(2));
-  const tpMult = 2.00;
+  const tpMult = 2.20;
   const tpPctOverride = Number((slPct * tpMult).toFixed(2));
 
   return {
@@ -2471,7 +2651,7 @@ function simulateWhaleTrade15m(k, entryIdx, sig, riskUsd, forceSide = null) {
   const maxBars = Number(sig.maxBars15) || 32;
   const isFixedTp = sig.exitMode === 'FIXED_TP';
   const isSnapRunner = !isFixedTp && sig.exitMode === 'SNAP_RUNNER';
-  const fixedTpMult = Number(sig.tpMult) || 2.00;
+  const fixedTpMult = Number(sig.tpMult) || 2.20;
 
   const tighten = (pct) => {
     const ns = lockSpot(pct);
@@ -2592,13 +2772,14 @@ let liveBtcRegime = { ts: 0, regime: 'UNKNOWN', label: '⏳ BTC Rejimi hesaplan�
 function formatBtcRegimeLabel(regime, belowEma100 = true, aboveEma50 = false, btc24h = 0) {
   if (regime === 'BULL') {
     return btc24h >= 2.0
-      ? '🟢 BTC GÜÇLÜ BOĞA 24s≥+%2 (BB 2R + Balina L)'
-      : '🟢 BTC BOĞA (BB 2R + REJ 2R + Balina L)';
+      ? '🟢 BTC GÜÇLÜ BOĞA 24s≥+%2 (BB 2.2R + Balina L)'
+      : '🟢 BTC BOĞA (BB 2.2R + REJ 2.2R + Balina L)';
   }
   if (regime === 'BEAR') {
-    return (belowEma100 === false || btc24h >= 2.0)
-      ? '🟠 BTC ZAYIF AYI (REJ 2R + Akıllı Scout)'
-      : '🔴 BTC AYI (Balina S + REJ 2R + Akıllı Scout)';
+    if (belowEma100 === false || btc24h >= 2.0) return '🟠 BTC ZAYIF AYI (REJ 2.2R)';
+    return btc24h < 0
+      ? '🔴 BTC AYI (Balina S + REJ 2.2R + Scout)'
+      : '🔴 BTC AYI (Balina S + REJ 2.2R)';
   }
   if (regime === 'CHOP') return '🟡 BTC TESTERE (Yalnız Balina L · REJ Kapalı)';
   return '⏳ BTC Rejimi hesaplanıyor';
@@ -2904,8 +3085,8 @@ function analyzeCoinForReplay(sym, k, meta, btcRegime, cutoffTs, mode) {
       }
     }
 
-    // 4. Öncelik: V11.5 Akıllı Trend Scout SHORT (YALNIZCA BTC AYI · -2.00≤btc15≤+0.30 · <3 açık pozisyon & ana motor boşsa · max 3 slot · %45 risk!)
-    if (btcReg === 'BEAR' && volM >= 10 && btc15m <= 0.30 && btc15m >= -2.00 && takerFast <= 45 && volMultFast >= 0.98 && cArr[i] < oArr[i] && ema20Arr[i] < ema50Arr[i]) {
+    // 4. Öncelik: V11.6 Akıllı Trend Scout SHORT (YALNIZCA BTC AYI + BTC<EMA100 + 24s<%0 · -2.00≤btc15≤+0.30 · <3 açık pozisyon & ana motor boşsa · max 3 slot · %45 risk!)
+    if (btcReg === 'BEAR' && btcBelow100 && btc24h < 0 && volM >= 10 && btc15m <= 0.30 && btc15m >= -2.00 && takerFast <= 45 && volMultFast >= 0.98 && cArr[i] < oArr[i] && ema20Arr[i] < ema50Arr[i]) {
       const sigSct = evaluateTrendScout15m(k, i, btc15m);
       if (sigSct && sigSct.approved) {
         seenEventKey.add(ts);
@@ -3288,7 +3469,7 @@ async function runHistoricalReplay(hours = 72, maxCoins = 120, opts = {}) {
           pSlot.ref.balanceAfter = Number(bal.toFixed(2));
           if (pSlot.netPnl <= -0.05) {
             lossStreak[pSlot.symbol] = (lossStreak[pSlot.symbol] || 0) + 1;
-            const coolMin = lossStreak[pSlot.symbol] >= 2 ? 120 : 15;
+            const coolMin = lossStreak[pSlot.symbol] >= 2 ? 120 : 60;
             coinCd[pSlot.symbol] = Math.max(coinCd[pSlot.symbol] || 0, pSlot.exitTs + coolMin * 60 * 1000);
             if (lossStreak[pSlot.symbol] >= 2) lossStreak[pSlot.symbol] = 1;
           } else if (pSlot.netPnl > 0.05) {
@@ -3848,7 +4029,7 @@ async function scanLoop() {
       const windowLbl = (secIn15mNow >= 4 && secIn15mNow <= 240)
         ? '⚡ 15m Tarama AÇIK'
         : `⏳ Sonraki 15m tarama: ${Math.ceil((900 - secIn15mNow) / 60)} dk`;
-      addLog(`🔥 [V11.5 Shield-15m Pro]: ${validTickers.length} Saf Kripto (${topCandidates.length} Aday ≥$5M) | ${liveBtcRegime.label} | Lider: ${topCandidates[0].symbol} (24s: %${topCandidates[0].chg.toFixed(1)}) | ${windowLbl} | Slot: ${activePositions.length}/${CONFIG.maxSlots}`);
+      addLog(`🔥 [V11.6 Shield-15m Pro]: ${validTickers.length} Saf Kripto (${topCandidates.length} Aday ≥$5M) | ${liveBtcRegime.label} | Lider: ${topCandidates[0].symbol} (24s: %${topCandidates[0].chg.toFixed(1)}) | ${windowLbl} | Slot: ${activePositions.length}/${CONFIG.maxSlots}`);
     }
 
     if (!global.whaleEvaluatedCandles) global.whaleEvaluatedCandles = new Map();
@@ -3961,8 +4142,8 @@ async function scanLoop() {
             const sigRej = evaluateEmaRejection15m(k15m, closedIdx, btc15mNow);
             if (sigRej && sigRej.approved) sig = sigRej;
           }
-          // 4. Öncelik: V11.2 Akıllı Trend Scout SHORT (YALNIZCA BTC AYI · <3 açık işlem & 01:00-05:00 TR hariç · max 3 slot · %45 risk!)
-          if (!sig && btcRegNow === 'BEAR' && vol24MNow >= 10 && !isNightScoutSBlocked(now)) {
+          // 4. Öncelik: V11.6 Akıllı Trend Scout SHORT (YALNIZCA BTC AYI + BTC<EMA100 + 24s<%0 · <3 açık işlem & 01:00-05:00 TR hariç · max 3 slot · %45 risk!)
+          if (!sig && btcRegNow === 'BEAR' && btcBelow100Now && btc24hNow < 0 && vol24MNow >= 10 && !isNightScoutSBlocked(now)) {
             const sigSct = evaluateTrendScout15m(k15m, closedIdx, btc15mNow);
             if (sigSct && sigSct.approved) sig = sigSct;
           }
@@ -4087,7 +4268,7 @@ async function scanLoop() {
         const isLongSide = side === 'LONG';
         const isFixedSig = sig.exitMode === 'FIXED_TP';
         const isSnapSig = !isFixedSig && sig.exitMode === 'SNAP_RUNNER';
-        const fixedTpMultSig = Number(sig.tpMult) || 2.00;
+        const fixedTpMultSig = Number(sig.tpMult) || 2.20;
         const tradeBePct = (isFixedSig || !isSnapSig) ? 0 : Number((tradeSlPct * 0.65).toFixed(2));
         const tradeTp1Pct = isFixedSig ? 0 : Number((tradeSlPct * (isSnapSig ? 0.85 : (isLongSide ? 1.30 : 1.25))).toFixed(2));
         const tradeTp2Pct = isFixedSig ? 0 : Number((tradeSlPct * (isSnapSig ? 1.15 : (isLongSide ? 3.00 : 2.20))).toFixed(2));
@@ -4425,7 +4606,7 @@ async function fastRiskLoop() {
 
       const isFixedTp = pos.exitMode === 'FIXED_TP';
       const isSnapRunner = !isFixedTp && pos.exitMode === 'SNAP_RUNNER';
-      const fixedTpMult = Number(pos.tpMult) || 2.00;
+      const fixedTpMult = Number(pos.tpMult) || 2.20;
       const beMult = isSnapRunner ? 0.65 : 0;
       const trailStartMult = isSnapRunner ? 0.85 : (isLong ? 1.30 : 1.25);
       const trailGapMult = isSnapRunner ? 0.40 : (isLong ? 0.65 : 0.55);
@@ -4629,7 +4810,7 @@ function settleRandomShadows(priceMap) {
     }
     const stopPrice = Number(s.stopPrice);
     const stopHit = long ? px <= stopPrice : px >= stopPrice;
-    const tpGoal = Number(s.tpPct) || (slPct * (isFixed ? 2.0 : (long ? 5.0 : 3.8)));
+    const tpGoal = Number(s.tpPct) || (slPct * (isFixed ? 2.2 : (long ? 5.0 : 3.8)));
     const maxHold = Number(s.maxTradeMin) || Number(CONFIG.maxTradeMin) || 360;
     let why = null;
     let bookMove = move;
@@ -4717,10 +4898,10 @@ function closeTrade(pos, exitReason) {
     formattedExitReason = `🔒 Runner İz Süren Kilitli Kâr (${signRoi} ROI / ${signPnl} / Zirve: +%${(pos.mfe || 0).toFixed(2)} Spot)`;
   }
 
-  // 🛡️ Aynı koinde ardışık zarar kalkanı + 15 dk hızlı soğuma (2 ardışık zararda 2 saat soğuma!)
+  // 🛡️ V11.6 Aynı koinde zarar kalkanı: tek zararda 60 dk (4 mum) soğuma, 2 ardışık zararda 2 saat soğuma!
   if (totalTradePnl <= -0.05) {
     coinLossCount[pos.symbol] = (coinLossCount[pos.symbol] || 0) + 1;
-    const coolMin = coinLossCount[pos.symbol] >= 2 ? 120 : 15;
+    const coolMin = coinLossCount[pos.symbol] >= 2 ? 120 : 60;
     coinCooldowns[pos.symbol] = now + (coolMin * 60 * 1000);
     if (coinLossCount[pos.symbol] >= 2) {
       addLog(`🛡️ [2-ZARAR KALKANI]: ${pos.symbol} üst üste 2 kez zarar etti ➔ 2 saat soğumaya alındı!`, 'WARN');
@@ -4805,6 +4986,7 @@ function closeTrade(pos, exitReason) {
   try {
     fs.writeFileSync(HISTORY_FILE, JSON.stringify(history.slice(0, 500), null, 2), 'utf8');
   } catch (e) {}
+  scheduleCloudBackup(true);
   try { runCourtSession(); } catch (e) {}
   applyCircuitBreaker();
 
@@ -5668,12 +5850,23 @@ function serveDashboardHtml() {
           </div>
         </div>
 
-        <div class="sidebar-section-title">🛡️ V11.5 SHIELD-15M PRO</div>
+        <div class="sidebar-section-title">🛡️ V11.6 SHIELD-15M PRO</div>
         <div class="sidebar-plan-card">
-          <div class="sidebar-plan-row">⏱️ <b>Saf Binance 15m (:00/:15/:30/:45):</b> Sıfır ara mum gürültüsü · Toplu fiyat ban koruması · <b>%100 Replay paritesi</b>.</div>
-          <div class="sidebar-plan-row">🐋 <b>Rejim + BTC 15m/24s Kalkanı:</b> <b>Balina 15m (No-BE Runner · L≤+%1.2 · S 24s<+%2)</b> · <b>EMA20 Reddi 2R (Chop & Boğa 24s≥+%2 Kapalı)</b> · <b>BB 2R (Boğa · 4/mum)</b> · <b>Scout (Ayı)</b>.</div>
+          <div class="sidebar-plan-row">⏱️ <b>Saf Binance 15m (:00/:15/:30/:45):</b> Sıfır ara mum gürültüsü · <b>%100 Replay paritesi</b> · <b>60dk zarar soğuma</b>.</div>
+          <div class="sidebar-plan-row">🐋 <b>Rejim + BTC 15m/24s Kalkanı:</b> <b>Balina 15m (No-BE Runner)</b> · <b>BB & EMA20 Reddi 2.2R TP (Chop & Boğa 24s≥+%2 Kapalı)</b> · <b>Scout (Ayı&lt;E100 · 24s&lt;%0)</b>.</div>
           <div class="sidebar-plan-row">🛡️ <b>Düşük-DD Risk Kalkanı:</b> <b>%1.4 Bileşik Risk</b> · <b>Gece 00-05 TR %20</b> · <b>-%25 DD Devre Kesici</b>.</div>
         </div>
+
+        <details id="cloudVaultDetails" style="margin-top:8px; background:var(--panel2); border:1px solid var(--border); border-radius:8px; padding:7px 9px;">
+          <summary style="cursor:pointer; display:flex; justify-content:space-between; align-items:center; list-style:none; font-size:10.5px; font-weight:800; color:var(--text);">
+            <span>☁️ BULUT YEDEK (GitHub Gist)</span>
+            <span id="cloudVaultPill" class="status-pill ${getCloudVaultPublicState().enabled ? 'green' : ''}" style="font-size:8.5px;padding:1.5px 6px;">${getCloudVaultPublicState().enabled ? 'AKTİF (KALICI)' : 'KURULMADI'}</span>
+          </summary>
+          <div style="margin-top:7px; display:flex; flex-direction:column; gap:6px;">
+            <div id="cloudVaultMeta" style="font-size:10px; color:var(--muted); line-height:1.35;">${getCloudVaultPublicState().enabled ? 'Render yeniden başlasa bile bakiye, geçmiş ve açık pozisyonlar otomatik kurtarılır.' : 'Render Environment içine <code>GITHUB_TOKEN</code> ve <code>BACKUP_GIST_ID</code> eklenince restart/deploy sıfırlaması tamamen biter.'}</div>
+            <button type="button" id="btnCloudBackupNow" onclick="triggerCloudBackupNow()" class="btn-action btn-secondary" style="min-height:28px; padding:4px 8px; font-size:10.5px;">☁️ Şimdi Buluta Yedekle</button>
+          </div>
+        </details>
 
         <details id="waDetails" style="margin-top:8px; background:var(--panel2); border:1px solid var(--border); border-radius:8px; padding:7px 9px;">
           <summary style="cursor:pointer; display:flex; justify-content:space-between; align-items:center; list-style:none; font-size:10.5px; font-weight:800; color:var(--text);">
@@ -5808,7 +6001,7 @@ function serveDashboardHtml() {
         <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:10px;">
           <div>
             <h2 style="margin:0; color:#38bdf8;">⏪ GEÇMİŞ REPLAY & EXCEL AKTARICI (CANLI PORTFÖY · LONG vs SHORT)</h2>
-            <div style="font-size:12px; color:var(--muted); margin-top:4px;">Varsayılan olarak canlı botun <b>${CONFIG.maxSlots} slotlu bileşik portföy</b> performansını (<b>≥$5M likit koinler · V11.5 Shield-15m Pro</b>) tarar; istersen <b>Tüm Binance (~488 koin)</b> üzerinde <b>Bot Girenler vs Pas Geçilenler · LONG vs SHORT</b> karşılaştırmasını yapıp <b>Excel (CSV)</b>'e aktarır.</div>
+            <div style="font-size:12px; color:var(--muted); margin-top:4px;">Varsayılan olarak canlı botun <b>${CONFIG.maxSlots} slotlu bileşik portföy</b> performansını (<b>≥$5M likit koinler · V11.6 Shield-15m Pro</b>) tarar; istersen <b>Tüm Binance (~488 koin)</b> üzerinde <b>Bot Girenler vs Pas Geçilenler · LONG vs SHORT</b> karşılaştırmasını yapıp <b>Excel (CSV)</b>'e aktarır.</div>
           </div>
           <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
             <select id="selReplayHours" style="background:var(--panel2); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-weight:800; font-size:11.5px;">
@@ -5820,7 +6013,7 @@ function serveDashboardHtml() {
               <option value="720">Son 30 Gün (720s)</option>
             </select>
             <select id="selReplayScope" style="background:var(--panel2); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-weight:800; font-size:11.5px;">
-              <option value="liquid" selected>🔥 Canlı Likit (≥$5M · V11.5 Shield-15m)</option>
+              <option value="liquid" selected>🔥 Canlı Likit (≥$5M · V11.6 Shield-15m)</option>
               <option value="all">🌐 Tüm Binance (~488 Koin)</option>
             </select>
             <select id="selReplayMode" style="background:var(--panel2); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-weight:800; font-size:11.5px;">
@@ -6370,6 +6563,7 @@ function serveDashboardHtml() {
         // ⚙️ Ayar senkronu (deploy sonrası sunucu varsayılana döndüyse tarayıcı kaydını geri yükler)
         syncSettings(data.settings, data.settingsCustomized);
         if (data.whatsapp) syncWhatsAppUi(data.whatsapp);
+        if (data.cloudVault) syncCloudVaultUi(data.cloudVault);
 
         // Performans & İstatistikler
         document.getElementById("stBalance").innerText = '$' + data.stats.balance;
@@ -6652,6 +6846,50 @@ function serveDashboardHtml() {
         fb.innerText = '🎲 Yeni gizli kanal: ' + topic + ' — Bunu ntfy uygulamasında + ile ekle, sonra Test Gönder!';
       }
     }
+    function syncCloudVaultUi(cv) {
+      if (!cv) return;
+      const pill = document.getElementById('cloudVaultPill');
+      if (pill) {
+        if (cv.enabled && !cv.lastError) {
+          pill.innerText = 'AKTİF (KALICI)';
+          pill.className = 'status-pill green';
+        } else if (cv.enabled && cv.lastError) {
+          pill.innerText = 'UYARI';
+          pill.className = 'status-pill amber';
+        } else {
+          pill.innerText = 'KURULMADI';
+          pill.className = 'status-pill';
+        }
+      }
+      const meta = document.getElementById('cloudVaultMeta');
+      if (meta && !meta.dataset.sticky) {
+        if (cv.enabled) {
+          const lastTxt = cv.lastPushAt ? new Date(cv.lastPushAt).toLocaleTimeString('tr-TR') : 'henüz yok';
+          meta.innerText = 'Gist: ' + (cv.gistIdShort || 'aktif') + ' · Son yedek: ' + lastTxt + (cv.lastError ? (' · Hata: ' + cv.lastError) : (' · Toplam: ' + (cv.pushCount || 0)));
+        }
+      }
+    }
+    async function triggerCloudBackupNow() {
+      const meta = document.getElementById('cloudVaultMeta');
+      const btn = document.getElementById('btnCloudBackupNow');
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch('/api/cloud-backup-now', { method: 'POST' });
+        const d = await res.json();
+        if (meta) {
+          meta.dataset.sticky = '1';
+          meta.style.color = d.ok ? 'var(--green)' : 'var(--amber)';
+          meta.innerText = d.ok
+            ? ('✅ Buluta yedeklendi ($' + Number(d.balance || 0).toFixed(2) + ' · ' + (d.trades || 0) + ' işlem)')
+            : ('⚠️ ' + (d.error || d.reason || 'Render Env: GITHUB_TOKEN ve BACKUP_GIST_ID tanımlı değil'));
+          setTimeout(() => { if (meta) { delete meta.dataset.sticky; meta.style.color = 'var(--muted)'; } }, 6000);
+        }
+      } catch (e) {
+        if (meta) meta.innerText = '⚠️ Bağlantı hatası';
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
     function syncWhatsAppUi(wa) {
       if (!wa) return;
       const pill = document.getElementById('waStatusPill');
@@ -6741,6 +6979,7 @@ function serveDashboardHtml() {
             setTimeout(function () { if (fb) delete fb.dataset.sticky; }, 5000);
           }
           if (data.whatsapp) syncWhatsAppUi(data.whatsapp);
+        if (data.cloudVault) syncCloudVaultUi(data.cloudVault);
         } else if (fb) {
           fb.dataset.sticky = '1';
           fb.style.color = 'var(--red)';
@@ -6788,6 +7027,7 @@ function serveDashboardHtml() {
           }
           if (fb) { fb.style.color = 'var(--green)'; fb.innerText = '✅ ' + (data.detail || 'Test bildirimi telefonuna gönderildi!'); }
           if (data.whatsapp) syncWhatsAppUi(data.whatsapp);
+        if (data.cloudVault) syncCloudVaultUi(data.cloudVault);
         } else if (fb) {
           fb.style.color = 'var(--red)';
           fb.innerText = '❌ ' + ((data && data.error) || 'Gönderilemedi');
@@ -7306,6 +7546,7 @@ const server = http.createServer(async (req, res) => {
       shadowCount: shadowSignals.length,
       btcRegime: liveBtcRegime,
       whatsapp: getWhatsAppPublicState(),
+      cloudVault: getCloudVaultPublicState(),
       feed: {
         book: bookFeed,
         futuresSymbols: [...symbolFeed.values()].filter(v => v === 'futures').length,
@@ -7432,6 +7673,7 @@ const server = http.createServer(async (req, res) => {
         try { runCourtSession(); } catch (e) {}
         applyCircuitBreaker();
         addLog(`📂 Yedek Dosyası Yüklendi: $${balance.toFixed(2)} Bakiye, ${history.length} İşlem, ${activePositions.length} Açık Pozisyon!`, 'RESTORE');
+        scheduleCloudBackup(true);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true, restored: history.length, restoredPositions: activePositions.length, balance }));
         return;
@@ -7444,6 +7686,20 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ ok: false, error: err.message }));
       return;
     }
+  }
+
+  // ☁️ MANUEL BULUT YEDEK TETİKLEME (GitHub Gist)
+  if (pathname === '/api/cloud-backup-now' && req.method === 'POST') {
+    const cfg = getCloudVaultConfig();
+    if (!cfg.enabled) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'GITHUB_TOKEN ve BACKUP_GIST_ID ortam değişkenleri ayarlı değil.' }));
+      return;
+    }
+    const result = await pushToCloudVault(false);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(result));
+    return;
   }
 
   if (pathname === '/api/close-position') {
@@ -7502,6 +7758,7 @@ const server = http.createServer(async (req, res) => {
     } catch (e) {}
     try { resetCourtSession(); } catch (e) {}
     persistState();
+    scheduleCloudBackup(true, true);
     addLog(`🧹 Bakiye $${balance.toFixed(2)} olarak ve işlem geçmişi tamamen sıfırlandı.`, 'RESET');
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: true, balance, resetEpoch }));
@@ -7686,25 +7943,35 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-// SUNUCUYU BAŞLAT
-initStorage();
-server.listen(PORT, () => {
-  addLog(`🌐 Web Sunucusu hazır: http://localhost:${PORT}`);
-  addLog(`🚀 Moonshot 7/24 Bulut Test Laboratuvarı Başlatıldı! (Bakiye: $${balance.toFixed(2)})`);
-  updateRadar();
-  setInterval(scanLoop, CONFIG.scanIntervalMs);
-  setInterval(fastRiskLoop, CONFIG.riskIntervalMs);
-  setInterval(updateRadar, CONFIG.radarIntervalMs);
+// SUNUCUYU BAŞLAT (Önce yerel disk, boşsa otomatik GitHub Gist Bulut Yedek kurtarma!)
+(async () => {
+  initStorage();
+  await restoreFromCloudVault();
+  server.listen(PORT, () => {
+    addLog(`🌐 Web Sunucusu hazır: http://localhost:${PORT}`);
+    addLog(`🚀 Moonshot 7/24 Bulut Test Laboratuvarı Başlatıldı! (Bakiye: $${balance.toFixed(2)} | V11.6 Shield-15m Pro)`);
+    updateRadar();
+    setInterval(scanLoop, CONFIG.scanIntervalMs);
+    setInterval(fastRiskLoop, CONFIG.riskIntervalMs);
+    setInterval(updateRadar, CONFIG.radarIntervalMs);
 
-  // 🛡️ Otomatik Uyku Önleyici (Keep-Alive Self Ping)
-  const KEEP_ALIVE_URL = process.env.RENDER_EXTERNAL_URL || "https://moonshot-cloud-bot.onrender.com";
-  setInterval(async () => {
-    try {
-      await fetch(`${KEEP_ALIVE_URL}/ping`, {
-        headers: { 'User-Agent': 'Moonshot-Internal-KeepAlive/1.0' }
-      });
-    } catch(e) {}
-  }, 4 * 60 * 1000);
+    // ☁️ 10 Dakikalık Bulut Yedek Güvenlik Senkronu
+    setInterval(() => {
+      if (cloudVaultState.dirty && !cloudVaultState.inFlight) {
+        pushToCloudVault(false).catch(() => {});
+      }
+    }, 10 * 60 * 1000);
 
-  applyCircuitBreaker();
-});
+    // 🛡️ Otomatik Uyku Önleyici (Keep-Alive Self Ping)
+    const KEEP_ALIVE_URL = process.env.RENDER_EXTERNAL_URL || "https://moonshot-cloud-bot.onrender.com";
+    setInterval(async () => {
+      try {
+        await fetch(`${KEEP_ALIVE_URL}/ping`, {
+          headers: { 'User-Agent': 'Moonshot-Internal-KeepAlive/1.0' }
+        });
+      } catch(e) {}
+    }, 4 * 60 * 1000);
+
+    applyCircuitBreaker();
+  });
+})();
