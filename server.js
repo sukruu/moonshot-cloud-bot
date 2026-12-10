@@ -100,8 +100,8 @@ function applyCircuitBreaker() {
     }
     return;
   }
-  const dynamicMargin = getDynamicMargin();
   circuitOn = false;
+  const dynamicMargin = getDynamicMargin();
   if (profitGuard) {
     CONFIG.maxSlots = Math.min(userRisk.maxSlots || 16, 12);
     CONFIG.marginPerTrade = dynamicMargin;
@@ -260,8 +260,8 @@ function coinLostTwiceToday(sym) {
 function todayNetPnl() {
   const today = istanbulDayKey();
   return (history || []).reduce((acc, h) => {
-    if (!h || !h.entryTimeMs) return acc;
-    if (istanbulDayKey(h.entryTimeMs) !== today) return acc;
+    if (!h) return acc;
+    if (getTradeCloseDayKey(h) !== today) return acc;
     return acc + (Number(h.pnl) || 0);
   }, 0);
 }
@@ -340,7 +340,7 @@ function sanitizeSettings(s) {
   if (inRange(riskPct, 1.0, 10.0)) out.riskPct = Number(riskPct.toFixed(1));
   if (lev !== null) out.leverage = Math.min(40, Math.max(5, Math.round(lev)));
   if (inRange(sl, 0.20, 3.5)) out.slPct = sl;
-  if (inRange(be, 0.15, 3.5)) out.bePct = be;
+  if (inRange(be, 0, 3.5)) out.bePct = be;
   if (inRange(moon, 0.80, 12.0)) out.moonPct = moon;
   if (inRange(tp1, 0.40, 6.0)) out.tp1Pct = tp1;
   if (inRange(tp2, 0.60, 8.0)) out.tp2Pct = tp2;
@@ -384,7 +384,7 @@ function loadSettings() {
       clean.riskPct = 1.4;
       clean.marginPerTrade = 6;
       clean.slPct = 1.50;
-      clean.bePct = 1.50;
+      clean.bePct = 0;
       clean.tp1Pct = 1.80;
       clean.tp2Pct = 3.50;
       clean.moonPct = 5.25;
@@ -553,8 +553,8 @@ function formatWaPrice(p) {
 
 function formatWaEngine(radarTag, strategy) {
   const tag = String(radarTag || '');
-  if (strategy === 'BB_MR' || tag.includes('BB DÖNÜŞ')) return '🧲 BB Dönüş 2R';
-  if (strategy === 'EMA_REJ' || tag.includes('EMA20 REDDİ')) return '📐 EMA20 Reddi 2R';
+  if (strategy === 'BB_MR' || tag.includes('BB DÖNÜŞ')) return '🧲 BB Dönüş 2.2R';
+  if (strategy === 'EMA_REJ' || tag.includes('EMA20 REDDİ')) return '📐 EMA20 Reddi 2.2R';
   if (strategy === 'SCOUT_S' || tag.includes('TREND SCOUT')) return '🎯 Trend Scout 15m';
   if (strategy === 'SCOUT_L' || tag.includes('BULL SCOUT')) return '🟢 Bull Scout 15m';
   if (strategy === 'HDIST' || tag.includes('GİZLİ DAĞITIM')) return '🕵️ Gizli Dağıtım';
@@ -758,8 +758,9 @@ function initStorage() {
     if (fs.existsSync(HISTORY_FILE)) {
       history = JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf8'));
       if (!Array.isArray(history)) history = [];
-      // 500 işlem sınırına ulaşmadıysa bakiyeyi geçmişten kesin eşitle; 500+ işlemde saved.balance'ı koru!
-      if (history.length > 0 && (history.length < 500 || !savedStateBalanceLoaded)) {
+      // 500 işlem sınırına ulaşmadıysa ve arşiv boşsa bakiyeyi geçmişten kesin eşitle; 500+ veya arşivli durumda saved.balance'ı koru!
+      const hasArchive = dailyArchive && Object.keys(dailyArchive).length > 0;
+      if (history.length > 0 && ((!hasArchive && history.length < 500) || !savedStateBalanceLoaded)) {
         const totalPnl = history.reduce((acc, h) => acc + (h.pnl || 0), 0);
         const activeTpPnl = Array.isArray(activePositions) ? activePositions.reduce((acc, p) => acc + (p.tp1Pnl || 0) + (p.tp2Pnl || 0), 0) : 0;
         balance = CONFIG.initialBalance + totalPnl + activeTpPnl;
@@ -926,6 +927,16 @@ function getCloudVaultPublicState() {
   };
 }
 
+async function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
+  const controller = new AbortController();
+  const tid = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(tid);
+  }
+}
+
 function buildCloudBackupPayload() {
   return {
     appName: "Moonshot 7/24 Cloud Bot",
@@ -936,6 +947,12 @@ function buildCloudBackupPayload() {
     initialBalance: CONFIG.initialBalance,
     resetEpoch,
     config: CONFIG,
+    userRisk: {
+      maxSlots: userRisk.maxSlots,
+      marginPerTrade: userRisk.marginPerTrade,
+      riskPct: CONFIG.riskPct,
+      leverage: CONFIG.leverage
+    },
     activePositions,
     coinCooldowns,
     coinLossCount,
@@ -959,7 +976,7 @@ async function pushToCloudVault(forceEmpty = false) {
   cloudVaultState.pendingForceEmpty = false;
   try {
     const payload = buildCloudBackupPayload();
-    const resp = await fetch(`https://api.github.com/gists/${encodeURIComponent(cfg.gistId)}`, {
+    const resp = await fetchWithTimeout(`https://api.github.com/gists/${encodeURIComponent(cfg.gistId)}`, {
       method: 'PATCH',
       headers: {
         'Authorization': `Bearer ${cfg.token}`,
@@ -968,7 +985,7 @@ async function pushToCloudVault(forceEmpty = false) {
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({ files: { [cfg.file]: { content: JSON.stringify(payload) } } })
-    });
+    }, 12000);
     if (!resp.ok) {
       const errTxt = (await resp.text().catch(() => '')).slice(0, 140);
       throw new Error(`HTTP ${resp.status}${errTxt ? ': ' + errTxt : ''}`);
@@ -1018,27 +1035,39 @@ async function restoreFromCloudVault() {
   if (history.length > 0 || activePositions.length > 0) return { ok: false, skipped: true, reason: 'local_state_present' };
   cloudVaultState.bootRestoring = true;
   try {
-    const resp = await fetch(`https://api.github.com/gists/${encodeURIComponent(cfg.gistId)}`, {
+    const resp = await fetchWithTimeout(`https://api.github.com/gists/${encodeURIComponent(cfg.gistId)}`, {
       method: 'GET',
       headers: {
         'Authorization': `Bearer ${cfg.token}`,
         'Accept': 'application/vnd.github+json',
         'User-Agent': 'Moonshot-Cloud-Bot/V11.6'
       }
-    });
+    }, 10000);
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const gist = await resp.json();
     const fObj = gist && gist.files && (gist.files[cfg.file] || Object.values(gist.files)[0]);
     if (!fObj) throw new Error('Gist dosyası bulunamadı');
     let rawContent = fObj.content || '';
     if (fObj.truncated && fObj.raw_url) {
-      const rawResp = await fetch(fObj.raw_url, { headers: { 'Authorization': `Bearer ${cfg.token}`, 'User-Agent': 'Moonshot-Cloud-Bot/V11.6' } });
+      const rawResp = await fetchWithTimeout(fObj.raw_url, { headers: { 'Authorization': `Bearer ${cfg.token}`, 'User-Agent': 'Moonshot-Cloud-Bot/V11.6' } }, 12000);
       if (rawResp.ok) rawContent = await rawResp.text();
     }
     const body = JSON.parse(rawContent);
     if (!body || !Array.isArray(body.history)) throw new Error('Geçersiz bulut yedek formatı');
+    if (!settingsCustomized && body.userRisk && typeof body.userRisk === 'object') {
+      const cleanUr = sanitizeSettings({
+        slots: body.userRisk.maxSlots,
+        margin: body.userRisk.marginPerTrade,
+        riskPct: body.userRisk.riskPct,
+        lev: body.userRisk.leverage
+      });
+      if (Object.keys(cleanUr).length > 0) {
+        Object.assign(CONFIG, cleanUr);
+        rememberUserRisk();
+      }
+    }
     history = body.history.slice(0, 500);
-    activePositions = Array.isArray(body.activePositions) ? body.activePositions.slice(0, CONFIG.maxSlots) : [];
+    activePositions = Array.isArray(body.activePositions) ? body.activePositions.slice(0, Math.max(CONFIG.maxSlots, userRisk.maxSlots || 16)) : [];
     coinCooldowns = (body.coinCooldowns && typeof body.coinCooldowns === 'object') ? body.coinCooldowns : {};
     coinLossCount = (body.coinLossCount && typeof body.coinLossCount === 'object') ? body.coinLossCount : {};
     dailyArchive = (body.dailyArchive && typeof body.dailyArchive === 'object') ? body.dailyArchive : {};
@@ -1088,16 +1117,35 @@ function persistState() {
 }
 
 function getPeakBalance() {
-  let peak = CONFIG.initialBalance || 100.0;
+  const initBal = Number(CONFIG.initialBalance) || 100.0;
+  let peak = Math.max(initBal, Number(balance) || initBal);
+  const archObj = (dailyArchive && typeof dailyArchive === 'object') ? dailyArchive : {};
+  const archKeys = Object.keys(archObj).sort();
+  let startFrom = initBal;
+  for (const dk of archKeys) {
+    const a = archObj[dk];
+    if (!a) continue;
+    const candidates = [Number(a.dayPeakBalance), Number(a.endBalance), Number(a.startBalance)];
+    for (const v of candidates) {
+      if (isFinite(v) && v > peak) peak = v;
+    }
+    if (isFinite(Number(a.endBalance))) startFrom = Number(a.endBalance);
+  }
   if (Array.isArray(history) && history.length > 0) {
-    let cur = CONFIG.initialBalance || 100.0;
-    const chron = [...history].reverse();
+    const chron = [...history].sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0));
+    let cur = startFrom;
+    if (archKeys.length === 0 && history.length >= 500) {
+      const totalHistPnl = chron.reduce((acc, h) => acc + (Number(h.pnl) || 0), 0);
+      cur = Math.max(1, (Number(balance) || initBal) - totalHistPnl);
+    }
     for (const h of chron) {
-      cur += (h.pnl || 0);
+      cur += (Number(h.pnl) || 0);
       if (cur > peak) peak = cur;
+      const ba = Number(h.balanceAfter);
+      if (h.balanceAfter != null && isFinite(ba) && ba > peak) peak = ba;
     }
   }
-  return Math.max(peak, balance);
+  return Math.max(peak, Number(balance) || initBal);
 }
 
 function getTradeRadarFields(trade) {
@@ -1176,6 +1224,11 @@ function computeTradeAnalytics(trade) {
   return { dayTr, mfeUsd, maeUsd, riskUsd, netR, mfeR, btcRegimeEntry, btc24hEntry };
 }
 
+function isMegaWinExit(reason) {
+  const r = String(reason || '');
+  return r.includes('MOONSHOT') || r.includes('TP1+TP2') || r.includes('kâr alındı');
+}
+
 function archiveEvictedTrade(t) {
   if (!t || typeof t !== 'object') return;
   const an = computeTradeAnalytics(t);
@@ -1185,12 +1238,21 @@ function archiveEvictedTrade(t) {
   const balBefore = balAfter !== null ? Number((balAfter - pnl).toFixed(2)) : null;
   let rec = dailyArchive[day];
   if (!rec) {
+    let prevBal = Number(CONFIG.initialBalance) || 100;
+    const priorDays = Object.keys(dailyArchive).filter(d => d < day).sort();
+    if (priorDays.length > 0) {
+      const lastPrior = dailyArchive[priorDays[priorDays.length - 1]];
+      if (lastPrior && isFinite(Number(lastPrior.endBalance))) prevBal = Number(lastPrior.endBalance);
+    }
+    const startBal = balBefore !== null ? balBefore : prevBal;
+    const initEndBal = balAfter !== null ? balAfter : Number((startBal + pnl).toFixed(2));
     rec = {
       day,
       trades: 0,
       wins: 0,
       losses: 0,
       breakevens: 0,
+      megaWins: 0,
       netPnl: 0,
       grossWin: 0,
       grossLoss: 0,
@@ -1201,15 +1263,19 @@ function archiveEvictedTrade(t) {
       maxLossUsd: null,
       maxLossSym: '-',
       maxMfeUsd: 0,
-      startBalance: balBefore !== null ? balBefore : (Number(CONFIG.initialBalance) || 100),
-      endBalance: balAfter !== null ? balAfter : (Number(CONFIG.initialBalance) || 100),
-      dayPeakBalance: balBefore !== null ? Math.max(balBefore, balAfter) : (Number(CONFIG.initialBalance) || 100),
-      dayLowBalance: balBefore !== null ? Math.min(balBefore, balAfter) : (Number(CONFIG.initialBalance) || 100),
+      startBalance: startBal,
+      endBalance: startBal,
+      dayPeakBalance: startBal,
+      dayLowBalance: startBal,
       intradayDdPct: 0
     };
     dailyArchive[day] = rec;
+    if (balAfter === null && initEndBal !== startBal) {
+      // İlk trade aşağıda endBalance'a eklenecek; başlangıç bakiyesini startBal olarak koruyoruz
+    }
   }
   rec.trades++;
+  if (isMegaWinExit(t.exitReason)) rec.megaWins = (Number(rec.megaWins) || 0) + 1;
   rec.netPnl = Number((rec.netPnl + pnl).toFixed(4));
   if (pnl > 0.05) { rec.wins++; rec.grossWin = Number((rec.grossWin + pnl).toFixed(4)); }
   else if (pnl < -0.05) { rec.losses++; rec.grossLoss = Number((rec.grossLoss + Math.abs(pnl)).toFixed(4)); }
@@ -1218,13 +1284,12 @@ function archiveEvictedTrade(t) {
   if (an.mfeUsd !== null && an.mfeUsd > rec.maxMfeUsd) rec.maxMfeUsd = an.mfeUsd;
   if (rec.maxWinUsd === null || pnl > rec.maxWinUsd) { rec.maxWinUsd = pnl; rec.maxWinSym = t.symbol || '-'; }
   if (rec.maxLossUsd === null || pnl < rec.maxLossUsd) { rec.maxLossUsd = pnl; rec.maxLossSym = t.symbol || '-'; }
-  if (balAfter !== null) {
-    rec.endBalance = balAfter;
-    if (balAfter > rec.dayPeakBalance) rec.dayPeakBalance = balAfter;
-    if (balAfter < rec.dayLowBalance) rec.dayLowBalance = balAfter;
-    const dd = rec.dayPeakBalance > 0 ? ((rec.dayPeakBalance - balAfter) / rec.dayPeakBalance) * 100 : 0;
-    if (dd > rec.intradayDdPct) rec.intradayDdPct = Number(dd.toFixed(2));
-  }
+  const nextEndBal = balAfter !== null ? balAfter : Number(((Number(rec.endBalance) || Number(rec.startBalance) || 100) + pnl).toFixed(2));
+  rec.endBalance = nextEndBal;
+  if (nextEndBal > rec.dayPeakBalance) rec.dayPeakBalance = nextEndBal;
+  if (nextEndBal < rec.dayLowBalance) rec.dayLowBalance = nextEndBal;
+  const dd = rec.dayPeakBalance > 0 ? ((rec.dayPeakBalance - nextEndBal) / rec.dayPeakBalance) * 100 : 0;
+  if (dd > rec.intradayDdPct) rec.intradayDdPct = Number(dd.toFixed(2));
 }
 
 function buildDailySummary(hist = history, archive = dailyArchive) {
@@ -3867,10 +3932,6 @@ async function runHistoricalReplay(hours = 72, maxCoins = 120, opts = {}) {
           }
         };
 
-        const maxAuxSlots = Math.max(1, replaySlots >= 12 ? (replaySlots - 2) : (replaySlots >= 6 ? (replaySlots - 2) : Math.min(3, replaySlots - 1)));
-        const maxSameSide = replaySlots >= 14 ? Math.min(12, replaySlots - 4) : (replaySlots >= 6 ? (replaySlots - 2) : (replaySlots >= 4 ? 3 : replaySlots));
-        const maxRejSlots = Math.max(2, Math.min(7, Math.floor(replaySlots * 0.45)));
-        const maxScoutSlots = Math.max(1, Math.min(3, Math.floor(replaySlots * 0.25)));
         const isScoutEng = eng => eng === 'SCOUT_S' || eng === 'SCOUT_L';
         const barCoreCount = new Map();
         const barScoutTaken = new Map();
@@ -3894,11 +3955,15 @@ async function runHistoricalReplay(hours = 72, maxCoins = 120, opts = {}) {
           const profitGuardReplay = !severeReplay && curDdReplay >= 0.18;
           const liveSlotsReplay = severeReplay ? Math.min(replaySlots, 10) : (profitGuardReplay ? Math.min(replaySlots, 12) : replaySlots);
           const circMultReplay = severeReplay ? 0.50 : 1.0;
+          const liveMaxAuxSlots = Math.max(1, liveSlotsReplay >= 12 ? (liveSlotsReplay - 2) : (liveSlotsReplay >= 6 ? (liveSlotsReplay - 2) : Math.min(3, liveSlotsReplay - 1)));
+          const liveMaxSameSide = liveSlotsReplay >= 14 ? Math.min(12, liveSlotsReplay - 4) : (liveSlotsReplay >= 6 ? (liveSlotsReplay - 2) : (liveSlotsReplay >= 4 ? 3 : liveSlotsReplay));
+          const liveMaxRejSlots = Math.max(2, Math.min(7, Math.floor(liveSlotsReplay * 0.45)));
+          const liveMaxBbSlots = Math.max(2, Math.min(8, Math.floor(liveSlotsReplay * 0.50)));
+          const liveMaxScoutSlots = Math.max(1, Math.min(3, Math.floor(liveSlotsReplay * 0.25)));
           if (openSlots.length >= liveSlotsReplay) continue;
           if (openSlots.some(pSlot => pSlot.symbol === ev.symbol)) continue;
-          if (openSlots.filter(pSlot => pSlot.side === ev.side).length >= maxSameSide) continue;
-          if (ev.engine === 'EMA_REJ' && openSlots.filter(pSlot => pSlot.engine === 'EMA_REJ').length >= maxRejSlots) continue;
-          const liveMaxBbSlots = Math.max(2, Math.min(8, Math.floor(liveSlotsReplay * 0.50)));
+          if (openSlots.filter(pSlot => pSlot.side === ev.side).length >= liveMaxSameSide) continue;
+          if (ev.engine === 'EMA_REJ' && openSlots.filter(pSlot => pSlot.engine === 'EMA_REJ').length >= liveMaxRejSlots) continue;
           if (ev.engine === 'BB_MR' && (openSlots.filter(pSlot => pSlot.engine === 'BB_MR').length >= liveMaxBbSlots || (barBbTaken.get(ev.candleTs) || 0) >= 4)) continue;
           if (ev.engine === 'WHALE_15M' && (barWhaleTaken.get(ev.candleTs) || 0) >= 3) continue;
           if (isScoutEng(ev.engine)) {
@@ -3907,9 +3972,9 @@ async function runHistoricalReplay(hours = 72, maxCoins = 120, opts = {}) {
             const sctLimitBar = openSlots.length < 3 ? 1 : 0;
             const sctAlreadyBar = barScoutTaken.get(ev.candleTs) || 0;
             if (sctLimitBar <= 0 || coreInBar >= sctLimitBar || (coreInBar + sctAlreadyBar) >= sctLimitBar) continue;
-            if (openSlots.filter(pSlot => isScoutEng(pSlot.engine)).length >= maxScoutSlots) continue;
+            if (openSlots.filter(pSlot => isScoutEng(pSlot.engine)).length >= liveMaxScoutSlots) continue;
           }
-          if (ev.isAux && openSlots.filter(pSlot => pSlot.isAux).length >= maxAuxSlots) continue;
+          if (ev.isAux && openSlots.filter(pSlot => pSlot.isAux).length >= liveMaxAuxSlots) continue;
           if ((coinCd[ev.symbol] || 0) > evEntryTs) continue;
 
           const slPctEst = ev.slPct;
@@ -4026,8 +4091,8 @@ async function runHistoricalReplay(hours = 72, maxCoins = 120, opts = {}) {
       const engineBreakdown = buildGroupBreakdown(trades, t => t.tf, {
         '15m': '🐋 15dk Balina',
         '1H': '⏱️ 1S Balina',
-        'BB': '🧲 BB Dönüş 2R',
-        'REJ': '📐 EMA20 Reddi 2R',
+        'BB': '🧲 BB Dönüş 2.2R',
+        'REJ': '📐 EMA20 Reddi 2.2R',
         'SCT': '🎯 Trend Scout 15m',
         'SCTL': '🟢 Bull Scout 15m',
         'DON': '📉 Donchian Kırılım',
@@ -4749,8 +4814,8 @@ async function scanLoop() {
           moonPct: tradeMoonPct,
           convictionTier: sig.engine || 'WHALE_15M',
           convictionScore: sig.isAux ? 85 : 95,
-          convictionLabel: isBbSig ? '🧲 BB DÖNÜŞ 2R'
-            : (isRejSig ? '📐 EMA20 REDDİ 2R'
+          convictionLabel: isBbSig ? '🧲 BB DÖNÜŞ 2.2R'
+            : (isRejSig ? '📐 EMA20 REDDİ 2.2R'
             : (isSctSig ? '🎯 TREND SCOUT 15m'
             : (isSctLSig ? '🟢 BULL SCOUT 15m'
             : (isHdSig ? '🕵️ GİZLİ DAĞITIM'
@@ -4848,6 +4913,7 @@ async function scanLoop() {
           const adjRiskUsd = Number((finalMargin * pick.position.leverage * ((pick.tradeSlPct + 0.09) / 100)).toFixed(2));
           pick.radarTag = pick.radarTag.replace(/Risk: ~\$[\d\.]+/, `Risk: ~$${adjRiskUsd.toFixed(2)}`);
           pick.position.radarTag = pick.radarTag;
+          pick.position.riskUsd = adjRiskUsd;
         }
         pick.tradeMargin = finalMargin;
         pick.position.margin = pick.tradeMargin;
@@ -4888,7 +4954,7 @@ async function scanLoop() {
         if (randomOpen.length > 32) randomOpen.shift();
         const isFixedOpen = pick.position.exitMode === 'FIXED_TP';
         const moonR = isFixedOpen
-          ? `${(Number(pick.position.tpMult) || 2.0).toFixed(1)}R Limit-TP`
+          ? `${(Number(pick.position.tpMult) || 2.2).toFixed(1)}R Limit-TP`
           : (pick.position.exitMode === 'SNAP_RUNNER' ? 'BB' : (pick.side === 'LONG' ? '5.0R' : '3.8R'));
         const beLogTxt = pick.position.bePct > 0 ? `BE: +%${pick.position.bePct.toFixed(2)}` : 'BE: kapalı';
         const exitDetailLog = isFixedOpen
@@ -5068,11 +5134,15 @@ async function fastRiskLoop() {
         }
       }
 
-      // 🚀 Kademe 3: SAF 2.0R LİMİT TP veya MOONSHOT HEDEFİ!
+      // 🚀 Kademe 3: SAF 2.2R LİMİT TP veya MOONSHOT HEDEFİ!
       if (!exitReason && move >= moonGoal) {
+        if (isFixedTp) {
+          pos.currentPrice = lockSpot(moonGoal);
+        }
         const fixedLabel = pos.strategy === 'EMA_REJ' ? 'EMA20 REDDİ LIMIT TP' : 'BB DÖNÜŞ LIMIT TP';
+        const fillDisplayMove = isFixedTp ? moonGoal : move;
         exitReason = isFixedTp
-          ? `🎯 ${fixedLabel} (+${fixedTpMult.toFixed(1)}R) kâr alındı (+%${move.toFixed(2)} / hedef +%${moonGoal.toFixed(2)})`
+          ? `🎯 ${fixedLabel} (+${fixedTpMult.toFixed(1)}R) kâr alındı (+%${fillDisplayMove.toFixed(2)} / hedef +%${moonGoal.toFixed(2)})`
           : (isSnapRunner
             ? `🎯 BB DÖNÜŞ HEDEFİ kâr alındı (+%${move.toFixed(2)} / hedef %${moonGoal.toFixed(2)})`
             : `🎯 ${moonMult.toFixed(1)}R BALİNA MOONSHOT ALINDI (+%${move.toFixed(2)} / hedef %${moonGoal.toFixed(2)})`);
@@ -5145,6 +5215,7 @@ function schedulePostTradeTelemetry(tradeRecord, entryTimeMs) {
           tradeRecord[cp.key] = Number(move.toFixed(2));
           fs.writeFileSync(HISTORY_FILE, JSON.stringify(history.slice(0, 500), null, 2), 'utf8');
           rewriteCsvFile();
+          scheduleCloudBackup(false);
         }
       } catch (e) {}
     }, delayMs);
@@ -5162,6 +5233,7 @@ function stampOpposite(linkId, pnl) {
   try {
     fs.writeFileSync(HISTORY_FILE, JSON.stringify(history.slice(0, 500), null, 2), 'utf8');
     rewriteCsvFile();
+    scheduleCloudBackup(false);
   } catch (e) {}
 }
 
@@ -5405,36 +5477,34 @@ function closeTrade(pos, exitReason) {
 }
 
 // 4. HTML VE WEBSİTESİ (BİREBİR EKRAN 1 TASARIMI)
-function getStats() {
-  const totalTrades = history.length;
-  const wins = history.filter(h => (h.pnl || 0) > 0.05).length;
-  const losses = history.filter(h => (h.pnl || 0) < -0.05).length;
-  const breakevens = totalTrades - wins - losses;
-  const winRate = totalTrades > 0 ? ((wins / totalTrades) * 100).toFixed(1) : "0.0";
-  const totalPnl = history.reduce((acc, h) => acc + (h.pnl || 0), 0);
-  const totalRoi = (totalPnl / CONFIG.initialBalance) * 100;
-  const megaWins = history.filter(h => {
-    const r = String(h.exitReason || '');
-    return r.includes('MOONSHOT') || r.includes('TP1+TP2') || r.includes('kâr alındı');
-  }).length;
+function getStats(dailyListOverride = null) {
+  const dailyList = Array.isArray(dailyListOverride) ? dailyListOverride : buildDailySummary(history);
+  const allTime = computeAllTimeDailyTotals(dailyList);
+
+  const histMegaWins = history.filter(h => isMegaWinExit(h.exitReason)).length;
+  const archMegaWins = Object.values(dailyArchive || {}).reduce((acc, a) => acc + (Number(a && a.megaWins) || 0), 0);
+  const megaWins = histMegaWins + archMegaWins;
+
+  const totalTrades = allTime ? allTime.trades : history.length;
+  const wins = allTime ? allTime.wins : history.filter(h => (h.pnl || 0) > 0.05).length;
+  const losses = allTime ? allTime.losses : history.filter(h => (h.pnl || 0) < -0.05).length;
+  const breakevens = allTime ? allTime.breakevens : (totalTrades - wins - losses);
+  const winRate = allTime ? allTime.winRate.toFixed(1) : (totalTrades > 0 ? ((wins / totalTrades) * 100).toFixed(1) : "0.0");
+  const totalPnl = allTime ? allTime.netPnl : history.reduce((acc, h) => acc + (h.pnl || 0), 0);
+  const initBal = Number(CONFIG.initialBalance) || 100;
+  const totalRoi = initBal > 0 ? ((totalPnl / initBal) * 100) : 0;
 
   const peak = getPeakBalance();
   const ddPct = peak > 0 ? (((peak - balance) / peak) * 100).toFixed(1) : "0.0";
 
-  let grossWinUsd = 0, grossLossUsd = 0;
-  let bestTrade = null, worstTrade = null;
-  for (const h of history) {
-    const p = Number(h.pnl) || 0;
-    if (p > 0.05) grossWinUsd += p;
-    else if (p < -0.05) grossLossUsd += Math.abs(p);
-    if (!bestTrade || p > bestTrade.pnl) bestTrade = { pnl: p, sym: h.symbol || '-' };
-    if (!worstTrade || p < worstTrade.pnl) worstTrade = { pnl: p, sym: h.symbol || '-' };
-  }
-  const profitFactor = grossLossUsd > 0 ? (grossWinUsd / grossLossUsd).toFixed(2) : (grossWinUsd > 0 ? '99.99' : '0.00');
-  const avgWinUsd = wins > 0 ? (grossWinUsd / wins).toFixed(2) : '0.00';
-  const avgLossUsd = losses > 0 ? (-(grossLossUsd / losses)).toFixed(2) : '0.00';
+  const profitFactor = allTime ? allTime.pf.toFixed(2) : '0.00';
+  const avgWinUsd = allTime ? allTime.avgWinUsd.toFixed(2) : '0.00';
+  const avgLossUsd = allTime ? allTime.avgLossUsd.toFixed(2) : '0.00';
+  const bestTradeUsd = allTime ? allTime.maxWinUsd.toFixed(2) : '0.00';
+  const bestTradeSym = allTime ? allTime.maxWinSym : '-';
+  const worstTradeUsd = allTime ? allTime.maxLossUsd.toFixed(2) : '0.00';
+  const worstTradeSym = allTime ? allTime.maxLossSym : '-';
 
-  const dailyList = buildDailySummary(history);
   const todayKey = istanbulDayKey();
   const todayRec = dailyList.find(d => d.day === todayKey);
   let bestDay = null, worstDay = null;
@@ -5462,10 +5532,10 @@ function getStats() {
     profitFactor,
     avgWinUsd,
     avgLossUsd,
-    bestTradeUsd: bestTrade ? bestTrade.pnl.toFixed(2) : '0.00',
-    bestTradeSym: bestTrade ? bestTrade.sym : '-',
-    worstTradeUsd: worstTrade ? worstTrade.pnl.toFixed(2) : '0.00',
-    worstTradeSym: worstTrade ? worstTrade.sym : '-',
+    bestTradeUsd,
+    bestTradeSym,
+    worstTradeUsd,
+    worstTradeSym,
     todayPnl: todayRec ? todayRec.netPnl.toFixed(2) : '0.00',
     todayRoi: todayRec ? todayRec.roiPct.toFixed(2) : '0.00',
     todayTrades: todayRec ? todayRec.trades : 0,
@@ -5561,10 +5631,12 @@ function formatExitReasonCompact(reason) {
     short = '🛡️ Başabaş';
     badgeClass = 'badge-exit-be';
   } else if (reason.includes('EMA20 REDDİ') && reason.includes('kâr alındı')) {
-    short = '🎯 EMA20 2R TP';
+    const rm = reason.match(/\+([\d\.]+)R/);
+    short = `🎯 EMA20 ${rm ? rm[1] : '2.2'}R TP`;
     badgeClass = 'badge-exit-tp';
   } else if (reason.includes('BB DÖNÜŞ') || reason.includes('kâr alındı')) {
-    short = '🎯 BB 2R TP';
+    const rm = reason.match(/\+([\d\.]+)R/);
+    short = `🎯 BB ${rm ? rm[1] : '2.2'}R TP`;
     badgeClass = 'badge-exit-tp';
   } else if (reason.includes('MOONSHOT ALINDI') || reason.includes('VUR-KAÇ HEDEFİ')) {
     short = '🎯 Moonshot TP';
@@ -6991,12 +7063,14 @@ function serveDashboardHtml() {
         short = '🛡️ Başabaş';
         badgeClass = 'badge-exit-be';
       } else if (reason.includes('EMA20 REDDİ') && reason.includes('kâr alındı')) {
-    short = '🎯 EMA20 2R TP';
-    badgeClass = 'badge-exit-tp';
-  } else if (reason.includes('BB DÖNÜŞ') || reason.includes('kâr alındı')) {
-    short = '🎯 BB 2R TP';
-    badgeClass = 'badge-exit-tp';
-  } else if (reason.includes('MOONSHOT ALINDI') || reason.includes('VUR-KAÇ HEDEFİ')) {
+        const rm = reason.match(/\\+([\\d\\.]+)R/);
+        short = '🎯 EMA20 ' + (rm ? rm[1] : '2.2') + 'R TP';
+        badgeClass = 'badge-exit-tp';
+      } else if (reason.includes('BB DÖNÜŞ') || reason.includes('kâr alındı')) {
+        const rm = reason.match(/\\+([\\d\\.]+)R/);
+        short = '🎯 BB ' + (rm ? rm[1] : '2.2') + 'R TP';
+        badgeClass = 'badge-exit-tp';
+      } else if (reason.includes('MOONSHOT ALINDI') || reason.includes('VUR-KAÇ HEDEFİ')) {
         short = '🎯 Moonshot TP';
         badgeClass = 'badge-exit-tp';
       } else if (reason.includes('Lazer Vur-Kaç') || reason.includes('Lazer Kâr Kilidi') || reason.includes('Kâr Kilidi')) {
@@ -7203,7 +7277,7 @@ function serveDashboardHtml() {
             const isLong = p.side === 'LONG';
             const isWin = (p.pnl || 0) >= 0;
             const stopText = p.exitMode === 'FIXED_TP'
-              ? '<span class="badge-be" style="background:#0284c7;color:#fff;">🎯 ' + (Number(p.tpMult) || 2.0).toFixed(1) + 'R TP (+%' + (p.moonPct || (p.slPct || 1.5) * 2).toFixed(2) + ') · SL -%' + (p.slPct || 1.5).toFixed(2) + '</span>'
+              ? '<span class="badge-be" style="background:#0284c7;color:#fff;">🎯 ' + (Number(p.tpMult) || 2.2).toFixed(1) + 'R TP (+%' + (p.moonPct || (p.slPct || 1.5) * 2.2).toFixed(2) + ') · SL -%' + (p.slPct || 1.5).toFixed(2) + '</span>'
               : (p.beLocked
                 ? (p.tp1Taken
                     ? '<span class="badge-be" style="background:#059669;color:#fff;">🔒 RUNNER İZ SÜREN</span>'
@@ -7265,7 +7339,7 @@ function serveDashboardHtml() {
               const isLong = p.side === 'LONG';
               const isWin = (p.pnl || 0) >= 0;
               const stopText = p.exitMode === 'FIXED_TP'
-                ? '<span class="badge-be" style="background:#0284c7;color:#fff;">🎯 ' + (Number(p.tpMult) || 2.0).toFixed(1) + 'R TP (+%' + (p.moonPct || (p.slPct || 1.5) * 2).toFixed(2) + ') · SL -%' + (p.slPct || 1.5).toFixed(2) + '</span>'
+                ? '<span class="badge-be" style="background:#0284c7;color:#fff;">🎯 ' + (Number(p.tpMult) || 2.2).toFixed(1) + 'R TP (+%' + (p.moonPct || (p.slPct || 1.5) * 2.2).toFixed(2) + ') · SL -%' + (p.slPct || 1.5).toFixed(2) + '</span>'
                 : (p.beLocked
                   ? (p.tp1Taken
                       ? '<span class="badge-be" style="background:#059669;color:#fff;">🔒 RUNNER İZ SÜREN</span>'
@@ -7676,7 +7750,7 @@ function renderActiveRows(positions) {
     const totOpenRoi = initM > 0 ? (totOpenPnl / initM) * 100 : (p.roi || 0);
     const isWin = totOpenPnl >= 0;
     const stopText = p.exitMode === 'FIXED_TP'
-      ? `<span class="badge-be" style="background:#0284c7;color:#fff;">🎯 ${(Number(p.tpMult) || 2.0).toFixed(1)}R TP (+%${(p.moonPct || (p.slPct || 1.5) * 2).toFixed(2)}) · SL -%${(p.slPct || CONFIG.slPct).toFixed(2)}</span>`
+      ? `<span class="badge-be" style="background:#0284c7;color:#fff;">🎯 ${(Number(p.tpMult) || 2.2).toFixed(1)}R TP (+%${(p.moonPct || (p.slPct || 1.5) * 2.2).toFixed(2)}) · SL -%${(p.slPct || CONFIG.slPct).toFixed(2)}</span>`
       : (p.beLocked
         ? (p.tp1Taken
             ? '<span class="badge-be" style="background:#059669;color:#fff;">🔒 RUNNER İZ SÜREN</span>'
@@ -7794,7 +7868,7 @@ function renderActiveCards(positions) {
     const totOpenRoi = initM > 0 ? (totOpenPnl / initM) * 100 : (p.roi || 0);
     const isWin = totOpenPnl >= 0;
     const stopText = p.exitMode === 'FIXED_TP'
-      ? `<span class="badge-be" style="background:#0284c7;color:#fff;">🎯 ${(Number(p.tpMult) || 2.0).toFixed(1)}R TP (+%${(p.moonPct || (p.slPct || 1.5) * 2).toFixed(2)}) · SL -%${(p.slPct || CONFIG.slPct).toFixed(2)}</span>`
+      ? `<span class="badge-be" style="background:#0284c7;color:#fff;">🎯 ${(Number(p.tpMult) || 2.2).toFixed(1)}R TP (+%${(p.moonPct || (p.slPct || 1.5) * 2.2).toFixed(2)}) · SL -%${(p.slPct || CONFIG.slPct).toFixed(2)}</span>`
       : (p.beLocked
         ? (p.tp1Taken
             ? '<span class="badge-be" style="background:#059669;color:#fff;">🔒 RUNNER İZ SÜREN</span>'
@@ -8141,9 +8215,10 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (pathname === '/api/status') {
+    const dailySummaryNow = buildDailySummary(history);
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
-      stats: getStats(),
+      stats: getStats(dailySummaryNow),
       positions: activePositions,
       history: history.slice(0, 50),
       logs: logs.slice(0, 50),
@@ -8152,8 +8227,8 @@ const server = http.createServer(async (req, res) => {
       settings: getSettingsPayload(),
       settingsCustomized: settingsCustomized,
       report: buildTradeReport(),
-      dailySummary: buildDailySummary(history),
-      allTimeDailyTotals: computeAllTimeDailyTotals(buildDailySummary(history)),
+      dailySummary: dailySummaryNow,
+      allTimeDailyTotals: computeAllTimeDailyTotals(dailySummaryNow),
       teamStatus: engineSnapshot(),
       dynamic: DYNAMIC,
       pingStats: pingStats,
@@ -8206,7 +8281,10 @@ const server = http.createServer(async (req, res) => {
           });
         }
         history.sort((a, b) => (b.id || 0) - (a.id || 0));
-        if (history.length > 500) history = history.slice(0, 500);
+        while (history.length > 500) {
+          const evicted = history.pop();
+          archiveEvictedTrade(evicted);
+        }
 
         let restoredPositions = 0;
         if (Array.isArray(body.positions) && body.positions.length > 0 && activePositions.length === 0) {
@@ -8214,9 +8292,13 @@ const server = http.createServer(async (req, res) => {
           restoredPositions = activePositions.length;
         }
 
-        const totalPnl = history.reduce((acc, h) => acc + (h.pnl || 0), 0);
-        const activeTpPnl = Array.isArray(activePositions) ? activePositions.reduce((acc, p) => acc + (p.tp1Pnl || 0) + (p.tp2Pnl || 0), 0) : 0;
-        balance = CONFIG.initialBalance + totalPnl + activeTpPnl;
+        if (Object.keys(dailyArchive).length === 0) {
+          const totalPnl = history.reduce((acc, h) => acc + (h.pnl || 0), 0);
+          const activeTpPnl = Array.isArray(activePositions) ? activePositions.reduce((acc, p) => acc + (p.tp1Pnl || 0) + (p.tp2Pnl || 0), 0) : 0;
+          balance = CONFIG.initialBalance + totalPnl + activeTpPnl;
+        } else if (body.balance !== undefined && isFinite(Number(body.balance))) {
+          balance = Number(body.balance);
+        }
 
         rebuildCoinLossHistory();
         rewriteCsvFile();
@@ -8490,6 +8572,7 @@ const server = http.createServer(async (req, res) => {
     saveSettings();
     applyCircuitBreaker();
     replayCache.clear();
+    scheduleCloudBackup(false);
     addLog(`⚙️ Ayarlar kaydedildi: Slot ${CONFIG.maxSlots} | Risk %${CONFIG.riskPct} (Limitsiz Bileşik) | ${CONFIG.leverage}x | SL %${CONFIG.slPct}`, 'INFO');
 
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -8600,9 +8683,9 @@ const server = http.createServer(async (req, res) => {
     const KEEP_ALIVE_URL = process.env.RENDER_EXTERNAL_URL || "https://moonshot-cloud-bot.onrender.com";
     setInterval(async () => {
       try {
-        await fetch(`${KEEP_ALIVE_URL}/ping`, {
+        await fetchWithTimeout(`${KEEP_ALIVE_URL}/ping`, {
           headers: { 'User-Agent': 'Moonshot-Internal-KeepAlive/1.0' }
-        });
+        }, 8000);
       } catch(e) {}
     }, 4 * 60 * 1000);
 

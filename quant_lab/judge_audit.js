@@ -87,7 +87,22 @@ class JudicialAuditCourt {
         return;
       }
 
+      const now = Date.now();
+      const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+      const parseTradeMs = (tr) => {
+        if (tr && Number.isFinite(Number(tr.closeTimeMs)) && Number(tr.closeTimeMs) > 0) return Number(tr.closeTimeMs);
+        if (tr && Number.isFinite(Number(tr.entryTimeMs)) && Number(tr.entryTimeMs) > 0) return Number(tr.entryTimeMs);
+        const ds = tr && typeof tr.dateFullStr === 'string' ? tr.dateFullStr.trim() : '';
+        const m = ds.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})\s+(\d{1,2}):(\d{1,2}):(\d{1,2})/);
+        if (m) {
+          const utcMs = Date.UTC(Number(m[3]), Number(m[2]) - 1, Number(m[1]), Number(m[4]) - 3, Number(m[5]), Number(m[6]));
+          if (Number.isFinite(utcMs)) return utcMs;
+        }
+        return 0;
+      };
+
       const coinOffenses = {};
+      const coinLastOffenseMs = {};
       let totalScores = 0;
       let trialsCount = 0;
       let convictions = 0;
@@ -100,6 +115,7 @@ class JudicialAuditCourt {
         const side = t.side || 'LONG';
         const taker = t.takerBuyRatio || 50;
         const chg24 = t.chg24h || 0;
+        const tradeMs = parseTradeMs(t);
 
         let score = 80;
         const offenses = [];
@@ -138,27 +154,30 @@ class JudicialAuditCourt {
         if (score < 55) {
           verdict = 'MAHKUMİYET (Ağır Kural İhlali)';
           convictions++;
-          coinOffenses[sym] = (coinOffenses[sym] || 0) + 1;
+          if (tradeMs === 0 || (now - tradeMs) <= sevenDaysMs) {
+            coinOffenses[sym] = (coinOffenses[sym] || 0) + 1;
+            if (tradeMs > (coinLastOffenseMs[sym] || 0)) coinLastOffenseMs[sym] = tradeMs;
+          }
         } else {
           acquittals++;
         }
       }
 
-      // Sabıka Kaydı: 2 kez mahkum olan koinlere 24 saat infaz kararı
-      const now = Date.now();
+      // Sabıka Kaydı: Son 7 günde 2 kez mahkum olan koinlere son mahkumiyetten itibaren 24 saat infaz (restart'ta süresi dolmuş cezaları yeniden başlatmaz!)
       for (const [sym, count] of Object.entries(coinOffenses)) {
         if (count >= 2) {
+          const lastOffMs = coinLastOffenseMs[sym] || 0;
+          const banUntil = lastOffMs > 0 ? (lastOffMs + 24 * 60 * 60 * 1000) : (now + 24 * 60 * 60 * 1000);
+          if (banUntil <= now) continue;
           const existing = this.probationList[sym];
-          // Eğer zaten aktif bir ceza varsa süresini sıfırlama, orijinal süreyi koru
-          if (existing && existing.bannedUntil > now) {
+          if (existing && existing.bannedUntil > now && existing.offenseCount >= count) {
             continue;
           }
-          // Eğer ceza süresi geçmişte dolduysa ve yeni duruşmada ilave suç eklenmediyse tekrar cezalandırma
           if (existing && existing.bannedUntil <= now && existing.offenseCount >= count) {
             continue;
           }
           this.probationList[sym] = {
-            bannedUntil: now + (24 * 60 * 60 * 1000),
+            bannedUntil: banUntil,
             offenseCount: count,
             reason: `Tekrarlayan Ağır Kusur (${count} mahkumiyet) — Mahkeme Tedbiriyle Yasaklandı`
           };
