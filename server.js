@@ -122,12 +122,12 @@ function engineSnapshot() {
     userSlots: userRisk.maxSlots,
     userMargin: userRisk.marginPerTrade,
     gates: {
-      entry: 'V11.6 Shield-15m Pro · Gerçek 15m · BB/REJ 2.2R + Balina(No-BE) + Scout(Ayı<E100·24s<0%) · 60dk Soğuma',
+      entry: 'V11.7 Shield-15m Pro · Gerçek 15m · BB/REJ 2.2R + Balina(No-BE) + Scout(Ayı<E100·24s<0%) · 60dk + 72s LPP Karantina',
       book: 'defter fiyatı',
       judge: 'açık',
-      flow: 'V11.6 Rejim + BTC 15m/24s Kalkanı (Risk %1.4 · 2.2R TP · 60dk Zarar Soğuma · Gece %20 · -%25 DD · Gist Yedek)',
+      flow: 'V11.7 Rejim + BTC 15m/24s + Funding Squeeze (≤-%0.10) + 72s Karantina (Risk %1.4 · 2.2R TP · Gece %20 · -%25 DD · Gist)',
       freqai: 'kapalı',
-      funding: 'kapalı',
+      funding: 'açık (Short ≤ -%0.10 kalkan)',
       team: 'kapalı'
     }
   };
@@ -940,7 +940,7 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
 function buildCloudBackupPayload() {
   return {
     appName: "Moonshot 7/24 Cloud Bot",
-    version: "V11.6",
+    version: "V11.7",
     savedAt: Date.now(),
     exportDate: new Date().toISOString(),
     balance,
@@ -1942,6 +1942,9 @@ function getCachePolicy(relativePath) {
   if (relativePath.includes('exchangeInfo')) {
     return { ttlMs: 6 * 60 * 60 * 1000, staleMs: 24 * 60 * 60 * 1000 };
   }
+  if (relativePath.includes('premiumIndex')) {
+    return { ttlMs: 5 * 60 * 1000, staleMs: 30 * 60 * 1000 }; // V11.7 Funding Squeeze Kalkanı (tek toplu çağrı, 5 dk cache)
+  }
   if (relativePath.includes('limit=1500') || relativePath.includes('limit=1000') || relativePath.includes('limit=500') || relativePath.includes('endTime=')) {
     return { ttlMs: 10 * 60 * 1000, staleMs: 30 * 60 * 1000 }; // Geçmiş Replay mumları 10 dk önbellekte kalır (429 rate-limit engeli!)
   }
@@ -2108,6 +2111,7 @@ async function fetchBinanceRaw(relativePath) {
   const allowSpotFallback =
     !relativePath.includes('/fapi/v1/klines') &&
     !relativePath.includes('/fapi/v1/exchangeInfo') &&
+    !relativePath.includes('/fapi/v1/premiumIndex') &&
     !relativePath.includes('/fapi/v1/ticker/bookTicker') &&
     !relativePath.includes('/fapi/v1/ticker/price');
   if (!allowSpotFallback) {
@@ -3915,6 +3919,7 @@ async function runHistoricalReplay(hours = 72, maxCoins = 120, opts = {}) {
         const openSlots = [];
         const coinCd = {};
         const lossStreak = {};
+        const coinHist72 = {};
         const settleSlot = (pSlot) => {
           bal += pSlot.netPnl;
           if (bal < 1) bal = 1;
@@ -3929,6 +3934,17 @@ async function runHistoricalReplay(hours = 72, maxCoins = 120, opts = {}) {
             if (lossStreak[pSlot.symbol] >= 2) lossStreak[pSlot.symbol] = 1;
           } else if (pSlot.netPnl > 0.05) {
             lossStreak[pSlot.symbol] = 0;
+          }
+          // V11.7 LowProfitPairs (Freqtrade): Son 72s'de ≥3 işlem ve net ≤ -2.0R yapan toksik koin 24s karantinaya alınır!
+          if (!coinHist72[pSlot.symbol]) coinHist72[pSlot.symbol] = [];
+          coinHist72[pSlot.symbol].push({ ts: pSlot.exitTs, r: Number(pSlot.r) || 0 });
+          const cut72 = pSlot.exitTs - (72 * 3600 * 1000);
+          coinHist72[pSlot.symbol] = coinHist72[pSlot.symbol].filter(x => x.ts >= cut72);
+          if (coinHist72[pSlot.symbol].length >= 3) {
+            const sumR72 = coinHist72[pSlot.symbol].reduce((a, x) => a + x.r, 0);
+            if (sumR72 <= -2.0) {
+              coinCd[pSlot.symbol] = Math.max(coinCd[pSlot.symbol] || 0, pSlot.exitTs + (24 * 3600 * 1000));
+            }
           }
         };
 
@@ -3993,7 +4009,7 @@ async function runHistoricalReplay(hours = 72, maxCoins = 120, opts = {}) {
 
           const rec = buildTradeRecord(ev, riskUsd, bal);
           oppNetTotal += rec.oppPnl;
-          openSlots.push({ symbol: ev.symbol, side: ev.side, engine: ev.engine, isAux: !!ev.isAux, margin: actualMargin, exitTs: rec.exitTs, netPnl: rec.netPnl, ref: rec });
+          openSlots.push({ symbol: ev.symbol, side: ev.side, engine: ev.engine, isAux: !!ev.isAux, margin: actualMargin, exitTs: rec.exitTs, netPnl: rec.netPnl, r: riskUsd > 0 ? (rec.netPnl / riskUsd) : 0, ref: rec });
           if (isScoutEng(ev.engine)) barScoutTaken.set(ev.candleTs, (barScoutTaken.get(ev.candleTs) || 0) + 1);
           if (ev.engine === 'WHALE_15M') barWhaleTaken.set(ev.candleTs, (barWhaleTaken.get(ev.candleTs) || 0) + 1);
           if (ev.engine === 'BB_MR') barBbTaken.set(ev.candleTs, (barBbTaken.get(ev.candleTs) || 0) + 1);
@@ -4484,7 +4500,7 @@ async function scanLoop() {
       const windowLbl = (secIn15mNow >= 4 && secIn15mNow <= 240)
         ? '⚡ 15m Tarama AÇIK'
         : `⏳ Sonraki 15m tarama: ${Math.ceil((900 - secIn15mNow) / 60)} dk`;
-      addLog(`🔥 [V11.6 Shield-15m Pro]: ${validTickers.length} Saf Kripto (${topCandidates.length} Aday ≥$5M) | ${liveBtcRegime.label} | Lider: ${topCandidates[0].symbol} (24s: %${topCandidates[0].chg.toFixed(1)}) | ${windowLbl} | Slot: ${activePositions.length}/${CONFIG.maxSlots}`);
+      addLog(`🔥 [V11.7 Shield-15m Pro]: ${validTickers.length} Saf Kripto (${topCandidates.length} Aday ≥$5M) | ${liveBtcRegime.label} | Lider: ${topCandidates[0].symbol} (24s: %${topCandidates[0].chg.toFixed(1)}) | ${windowLbl} | Slot: ${activePositions.length}/${CONFIG.maxSlots}`);
     }
 
     if (!global.whaleEvaluatedCandles) global.whaleEvaluatedCandles = new Map();
@@ -4503,6 +4519,20 @@ async function scanLoop() {
     if (liveBtcRegime.slotTs !== expectedClosed15mTs) {
       return;
     }
+
+    // 🛡️ V11.7 Funding Rate Short-Squeeze Kalkanı: Tek toplu /fapi/v1/premiumIndex çağrısı (5dk cache, 0 rate-limit riski)
+    const fundingRateMap = new Map();
+    try {
+      const premAll = await fetchBinance('/fapi/v1/premiumIndex');
+      if (Array.isArray(premAll)) {
+        for (const pr of premAll) {
+          if (pr && pr.symbol && pr.lastFundingRate !== undefined) {
+            const frVal = parseFloat(pr.lastFundingRate);
+            if (isFinite(frVal)) fundingRateMap.set(pr.symbol, frVal);
+          }
+        }
+      }
+    } catch (e) {}
 
     // 10'lu paralel GERÇEK 15dk kline taraması (limit=160 -> weight=1, %100 Binance grafiği ve Replay ile birebir, ~130 koin = ~2 sn!)
     const klineFetchLimit = 160;
@@ -4647,6 +4677,14 @@ async function scanLoop() {
         }
 
         const side = sig.side;
+
+        // 🛡️ V11.7 Funding Short-Squeeze Kalkanı: Aşırı negatif funding (≤ -%0.10) altındaki sıkışmış koinlerde SHORT açma! (8/9 pencere doğrulamalı)
+        const coinFundingRate = fundingRateMap.has(sym) ? fundingRateMap.get(sym) : null;
+        if (side === 'SHORT' && coinFundingRate !== null && coinFundingRate <= -0.0010) {
+          addLog(`🛡️ [FUNDING SQUEEZE KALKANI]: ${sym} SHORT engellendi — Funding %${(coinFundingRate * 100).toFixed(3)} (≤ -%0.10 short sıkışma riski)`, 'WARN');
+          shadow('FUNDING_SQUEEZE_SKIP', { fundingPct: Number((coinFundingRate * 100).toFixed(4)) });
+          continue;
+        }
 
         let judgeClearance = null;
         try {
@@ -4833,6 +4871,7 @@ async function scanLoop() {
           btc15mEntry: btc15mNumeric,
           btcRegimeEntry: btcRegNow,
           btc24hEntry: Number(btc24hNow.toFixed(2)),
+          fundingRateEntry: coinFundingRate !== null ? Number((coinFundingRate * 100).toFixed(4)) : null,
           riskUsd: effectiveRiskUsd
         };
 
@@ -5452,7 +5491,8 @@ function closeTrade(pos, exitReason) {
     })(),
     mfeR: (pos.slPct != null && Number(pos.slPct) > 0) ? Number(((pos.mfe || 0) / Number(pos.slPct)).toFixed(2)) : null,
     btcRegimeEntry: pos.btcRegimeEntry || null,
-    btc24hEntry: pos.btc24hEntry != null ? Number(pos.btc24hEntry) : null
+    btc24hEntry: pos.btc24hEntry != null ? Number(pos.btc24hEntry) : null,
+    fundingRateEntry: pos.fundingRateEntry != null ? Number(pos.fundingRateEntry) : null
   };
 
   history.unshift(tradeRecord);
@@ -5460,6 +5500,30 @@ function closeTrade(pos, exitReason) {
     const evicted = history.pop();
     archiveEvictedTrade(evicted);
   }
+
+  // 🛡️ V11.7 LowProfitPairs (Freqtrade): Son 72 saatte ≥3 işlemde net ≤ -2.0R kaybeden toksik koini 24 saat karantinaya al!
+  try {
+    const cut72 = now - (72 * 60 * 60 * 1000);
+    let cnt72 = 0;
+    let sumR72 = 0;
+    for (const h of history) {
+      if (!h || h.symbol !== pos.symbol) continue;
+      const hMs = Number(h.closeTimeMs) || Number(h.entryTimeMs) || parseTrDateMs(h.dateFullStr, 0);
+      if (hMs < cut72) continue;
+      const anH = computeTradeAnalytics(h);
+      if (anH.netR !== null) {
+        cnt72++;
+        sumR72 += anH.netR;
+      }
+    }
+    if (cnt72 >= 3 && sumR72 <= -2.0) {
+      const lockUntil = now + (24 * 60 * 60 * 1000);
+      if ((coinCooldowns[pos.symbol] || 0) < lockUntil) {
+        coinCooldowns[pos.symbol] = lockUntil;
+        addLog(`🛡️ [72S KARANTİNA · LowProfitPairs]: ${pos.symbol} son 72s'de ${cnt72} işlemde ${sumR72.toFixed(2)}R zarar ➔ 24 saat karantinaya alındı!`, 'WARN');
+      }
+    }
+  } catch (e) {}
 
   appendTradeToCsv(tradeRecord);
   try {
@@ -6387,10 +6451,10 @@ function serveDashboardHtml() {
           </div>
         </div>
 
-        <div class="sidebar-section-title">🛡️ V11.6 SHIELD-15M PRO</div>
+        <div class="sidebar-section-title">🛡️ V11.7 SHIELD-15M PRO</div>
         <div class="sidebar-plan-card">
-          <div class="sidebar-plan-row">⏱️ <b>Saf Binance 15m (:00/:15/:30/:45):</b> Sıfır ara mum gürültüsü · <b>%100 Replay paritesi</b> · <b>60dk zarar soğuma</b>.</div>
-          <div class="sidebar-plan-row">🐋 <b>Rejim + BTC 15m/24s Kalkanı:</b> <b>Balina 15m (No-BE Runner)</b> · <b>BB & EMA20 Reddi 2.2R TP (Chop & Boğa 24s≥+%2 Kapalı)</b> · <b>Scout (Ayı&lt;E100 · 24s&lt;%0)</b>.</div>
+          <div class="sidebar-plan-row">⏱️ <b>Saf Binance 15m (:00/:15/:30/:45):</b> Sıfır ara mum gürültüsü · <b>60dk soğuma</b> · <b>72s Toksik Koin Karantinası (≥3 işl ≤-2R ➔ 24s)</b>.</div>
+          <div class="sidebar-plan-row">🐋 <b>Rejim + BTC & Funding Kalkanı:</b> <b>Balina 15m (No-BE)</b> · <b>BB & EMA20 Reddi 2.2R TP</b> · <b>Scout (Ayı&lt;E100·24s&lt;%0)</b> · <b>Funding ≤-%0.10 Short Kalkanı</b>.</div>
           <div class="sidebar-plan-row">🛡️ <b>Düşük-DD Risk Kalkanı:</b> <b>%1.4 Bileşik Risk</b> · <b>Gece 00-05 TR %20</b> · <b>-%25 DD Devre Kesici</b>.</div>
         </div>
 
@@ -6569,7 +6633,7 @@ function serveDashboardHtml() {
         <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:10px;">
           <div>
             <h2 style="margin:0; color:#38bdf8;">⏪ GEÇMİŞ REPLAY & EXCEL AKTARICI (CANLI PORTFÖY · LONG vs SHORT)</h2>
-            <div style="font-size:12px; color:var(--muted); margin-top:4px;">Varsayılan olarak canlı botun <b>${CONFIG.maxSlots} slotlu bileşik portföy</b> performansını (<b>≥$5M likit koinler · V11.6 Shield-15m Pro</b>) tarar; istersen <b>Tüm Binance (~488 koin)</b> üzerinde <b>Bot Girenler vs Pas Geçilenler · LONG vs SHORT</b> karşılaştırmasını yapıp <b>Excel (CSV)</b>'e aktarır.</div>
+            <div style="font-size:12px; color:var(--muted); margin-top:4px;">Varsayılan olarak canlı botun <b>${CONFIG.maxSlots} slotlu bileşik portföy</b> performansını (<b>≥$5M likit koinler · V11.7 Shield-15m Pro</b>) tarar; istersen <b>Tüm Binance (~488 koin)</b> üzerinde <b>Bot Girenler vs Pas Geçilenler · LONG vs SHORT</b> karşılaştırmasını yapıp <b>Excel (CSV)</b>'e aktarır.</div>
           </div>
           <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
             <select id="selReplayHours" style="background:var(--panel2); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-weight:800; font-size:11.5px;">
@@ -6581,7 +6645,7 @@ function serveDashboardHtml() {
               <option value="720">Son 30 Gün (720s)</option>
             </select>
             <select id="selReplayScope" style="background:var(--panel2); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-weight:800; font-size:11.5px;">
-              <option value="liquid" selected>🔥 Canlı Likit (≥$5M · V11.6 Shield-15m)</option>
+              <option value="liquid" selected>🔥 Canlı Likit (≥$5M · V11.7 Shield-15m)</option>
               <option value="all">🌐 Tüm Binance (~488 Koin)</option>
             </select>
             <select id="selReplayMode" style="background:var(--panel2); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-weight:800; font-size:11.5px;">
@@ -8666,7 +8730,7 @@ const server = http.createServer(async (req, res) => {
   await restoreFromCloudVault();
   server.listen(PORT, () => {
     addLog(`🌐 Web Sunucusu hazır: http://localhost:${PORT}`);
-    addLog(`🚀 Moonshot 7/24 Bulut Test Laboratuvarı Başlatıldı! (Bakiye: $${balance.toFixed(2)} | V11.6 Shield-15m Pro)`);
+    addLog(`🚀 Moonshot 7/24 Bulut Test Laboratuvarı Başlatıldı! (Bakiye: $${balance.toFixed(2)} | V11.7 Shield-15m Pro)`);
     updateRadar();
     setInterval(scanLoop, CONFIG.scanIntervalMs);
     setInterval(fastRiskLoop, CONFIG.riskIntervalMs);
