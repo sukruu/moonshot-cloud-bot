@@ -1131,7 +1131,247 @@ function csvNum(v, digits, wrap) {
   return wrap ? `"${wrap[0]}${body}${wrap[1] || ''}"` : body;
 }
 
+function getTradeCloseDayKey(trade) {
+  if (!trade) return istanbulDayKey();
+  if (trade.dateFullStr && typeof trade.dateFullStr === 'string') {
+    const m = trade.dateFullStr.trim().match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})/);
+    if (m) return `${m[3]}-${String(m[2]).padStart(2, '0')}-${String(m[1]).padStart(2, '0')}`;
+  }
+  const ms = trade.closeTimeMs || trade.entryTimeMs;
+  if (ms && isFinite(Number(ms))) return istanbulDayKey(Number(ms));
+  return istanbulDayKey();
+}
+
+function computeTradeAnalytics(trade) {
+  const dayTr = getTradeCloseDayKey(trade);
+  const notional = Number(trade.notional) || ((Number(trade.margin) || 0) * (Number(trade.leverage) || 0)) || 0;
+  const slPct = Number(trade.slPct) || 0;
+  const mfe = Number(trade.mfe) || 0;
+  const mae = Number(trade.mae) || 0;
+  const pnl = Number(trade.pnl) || 0;
+  const mfeUsd = (trade.mfeUsd !== null && trade.mfeUsd !== undefined && isFinite(Number(trade.mfeUsd)))
+    ? Number(trade.mfeUsd)
+    : (notional > 0 ? Number((notional * (mfe / 100)).toFixed(2)) : null);
+  const maeUsd = (trade.maeUsd !== null && trade.maeUsd !== undefined && isFinite(Number(trade.maeUsd)))
+    ? Number(trade.maeUsd)
+    : (notional > 0 ? Number((-Math.abs(notional * (mae / 100))).toFixed(2)) : null);
+  const riskUsd = (trade.riskUsd !== null && trade.riskUsd !== undefined && isFinite(Number(trade.riskUsd)))
+    ? Number(trade.riskUsd)
+    : ((notional > 0 && slPct > 0) ? Number((notional * ((slPct + 0.09) / 100)).toFixed(2)) : null);
+  const netR = (trade.netR !== null && trade.netR !== undefined && isFinite(Number(trade.netR)))
+    ? Number(trade.netR)
+    : ((riskUsd && riskUsd > 0) ? Number((pnl / riskUsd).toFixed(2)) : null);
+  const mfeR = (trade.mfeR !== null && trade.mfeR !== undefined && isFinite(Number(trade.mfeR)))
+    ? Number(trade.mfeR)
+    : (slPct > 0 ? Number((mfe / slPct).toFixed(2)) : null);
+  const btcRegimeEntry = trade.btcRegimeEntry ? String(trade.btcRegimeEntry) : null;
+  const btc24hEntry = (trade.btc24hEntry !== null && trade.btc24hEntry !== undefined && isFinite(Number(trade.btc24hEntry)))
+    ? Number(trade.btc24hEntry)
+    : null;
+  return { dayTr, mfeUsd, maeUsd, riskUsd, netR, mfeR, btcRegimeEntry, btc24hEntry };
+}
+
+function buildDailySummary(hist = history) {
+  const list = Array.isArray(hist) ? hist : [];
+  if (list.length === 0) return [];
+  const chron = [...list].sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0));
+  const totalHistPnl = chron.reduce((acc, t) => acc + (Number(t.pnl) || 0), 0);
+  const initBal = Number(CONFIG.initialBalance) || 100.0;
+  let runningBal = list.length >= 500 ? Math.max(1, balance - totalHistPnl) : initBal;
+  const dayMap = new Map();
+
+  for (const t of chron) {
+    const an = computeTradeAnalytics(t);
+    const day = an.dayTr;
+    const pnl = Number(t.pnl) || 0;
+    let rec = dayMap.get(day);
+    if (!rec) {
+      rec = {
+        day,
+        trades: 0,
+        wins: 0,
+        losses: 0,
+        breakevens: 0,
+        netPnl: 0,
+        grossWin: 0,
+        grossLoss: 0,
+        sumR: 0,
+        rCount: 0,
+        maxWinUsd: null,
+        maxWinSym: '-',
+        maxLossUsd: null,
+        maxLossSym: '-',
+        maxMfeUsd: 0,
+        startBalance: Number(runningBal.toFixed(2)),
+        endBalance: Number(runningBal.toFixed(2)),
+        dayPeakBalance: runningBal,
+        dayLowBalance: runningBal,
+        intradayDdPct: 0
+      };
+      dayMap.set(day, rec);
+    }
+    rec.trades++;
+    rec.netPnl += pnl;
+    if (pnl > 0.05) {
+      rec.wins++;
+      rec.grossWin += pnl;
+    } else if (pnl < -0.05) {
+      rec.losses++;
+      rec.grossLoss += Math.abs(pnl);
+    } else {
+      rec.breakevens++;
+    }
+    if (an.netR !== null) {
+      rec.sumR += an.netR;
+      rec.rCount++;
+    }
+    if (an.mfeUsd !== null && an.mfeUsd > rec.maxMfeUsd) rec.maxMfeUsd = an.mfeUsd;
+    if (rec.maxWinUsd === null || pnl > rec.maxWinUsd) {
+      rec.maxWinUsd = pnl;
+      rec.maxWinSym = t.symbol || '-';
+    }
+    if (rec.maxLossUsd === null || pnl < rec.maxLossUsd) {
+      rec.maxLossUsd = pnl;
+      rec.maxLossSym = t.symbol || '-';
+    }
+    runningBal += pnl;
+    if (runningBal > rec.dayPeakBalance) rec.dayPeakBalance = runningBal;
+    if (runningBal < rec.dayLowBalance) rec.dayLowBalance = runningBal;
+    const curDd = rec.dayPeakBalance > 0 ? ((rec.dayPeakBalance - runningBal) / rec.dayPeakBalance) * 100 : 0;
+    if (curDd > rec.intradayDdPct) rec.intradayDdPct = curDd;
+    rec.endBalance = Number(runningBal.toFixed(2));
+  }
+
+  return [...dayMap.values()].map(d => {
+    const winRate = d.trades > 0 ? (d.wins / d.trades) * 100 : 0;
+    const pf = d.grossLoss > 0 ? (d.grossWin / d.grossLoss) : (d.grossWin > 0 ? 99.99 : 0);
+    const roiPct = d.startBalance > 0 ? (d.netPnl / d.startBalance) * 100 : 0;
+    const avgWinUsd = d.wins > 0 ? (d.grossWin / d.wins) : 0;
+    const avgLossUsd = d.losses > 0 ? -(d.grossLoss / d.losses) : 0;
+    return {
+      day: d.day,
+      trades: d.trades,
+      wins: d.wins,
+      losses: d.losses,
+      breakevens: d.breakevens,
+      winRate: Number(winRate.toFixed(1)),
+      pf: Number(pf.toFixed(2)),
+      netPnl: Number(d.netPnl.toFixed(2)),
+      roiPct: Number(roiPct.toFixed(2)),
+      sumR: d.rCount > 0 ? Number(d.sumR.toFixed(2)) : null,
+      maxWinUsd: d.maxWinUsd !== null ? Number(d.maxWinUsd.toFixed(2)) : 0,
+      maxWinSym: d.maxWinSym,
+      maxLossUsd: d.maxLossUsd !== null ? Number(d.maxLossUsd.toFixed(2)) : 0,
+      maxLossSym: d.maxLossSym,
+      avgWinUsd: Number(avgWinUsd.toFixed(2)),
+      avgLossUsd: Number(avgLossUsd.toFixed(2)),
+      maxMfeUsd: Number(d.maxMfeUsd.toFixed(2)),
+      intradayDdPct: Number(d.intradayDdPct.toFixed(2)),
+      startBalance: d.startBalance,
+      endBalance: d.endBalance,
+      dayPeakBalance: Number(d.dayPeakBalance.toFixed(2)),
+      dayLowBalance: Number(d.dayLowBalance.toFixed(2))
+    };
+  }).reverse();
+}
+
+function buildDailySummaryCsv(hist = history) {
+  const daysDesc = buildDailySummary(hist);
+  const days = [...daysDesc].reverse(); // Excel grafik/sıralama için eskiden yeniye
+  const header = '\uFEFF' + [
+    'Gün (TR)',
+    'İşlem',
+    'Kazanan',
+    'Kaybeden',
+    'Başabaş',
+    'Kazanma (%)',
+    'Profit Factor',
+    'Günlük Net ($)',
+    'Günlük ROI (%)',
+    'Net R',
+    'En İyi İşlem ($)',
+    'En İyi Koin',
+    'En Kötü İşlem ($)',
+    'En Kötü Koin',
+    'Ort. Kazanç ($)',
+    'Ort. Zarar ($)',
+    'Max Görülen Kâr ($)',
+    'Gün İçi Max DD (%)',
+    'Gün Başı Kasa ($)',
+    'Gün Sonu Kasa ($)',
+    'Gün Zirve ($)',
+    'Gün Dip ($)'
+  ].join(';') + '\n';
+
+  const rows = days.map(d => [
+    d.day,
+    d.trades,
+    d.wins,
+    d.losses,
+    d.breakevens,
+    `"%${d.winRate.toFixed(1)}"`,
+    d.pf.toFixed(2),
+    `"${d.netPnl.toFixed(2)}"`,
+    `"%${d.roiPct.toFixed(2)}"`,
+    d.sumR !== null ? d.sumR.toFixed(2) : '"-"',
+    `"${d.maxWinUsd.toFixed(2)}"`,
+    d.maxWinSym,
+    `"${d.maxLossUsd.toFixed(2)}"`,
+    d.maxLossSym,
+    `"${d.avgWinUsd.toFixed(2)}"`,
+    `"${d.avgLossUsd.toFixed(2)}"`,
+    `"${d.maxMfeUsd.toFixed(2)}"`,
+    `"%${d.intradayDdPct.toFixed(2)}"`,
+    `"${d.startBalance.toFixed(2)}"`,
+    `"${d.endBalance.toFixed(2)}"`,
+    `"${d.dayPeakBalance.toFixed(2)}"`,
+    `"${d.dayLowBalance.toFixed(2)}"`
+  ].join(';'));
+
+  if (days.length > 0) {
+    const st = getStats();
+    const totTrades = days.reduce((a, d) => a + d.trades, 0);
+    const totWins = days.reduce((a, d) => a + d.wins, 0);
+    const totLosses = days.reduce((a, d) => a + d.losses, 0);
+    const totBe = days.reduce((a, d) => a + d.breakevens, 0);
+    const totNet = days.reduce((a, d) => a + d.netPnl, 0);
+    const totR = days.reduce((a, d) => a + (d.sumR || 0), 0);
+    const maxMfe = Math.max(...days.map(d => d.maxMfeUsd || 0));
+    const maxDayDd = Math.max(...days.map(d => d.intradayDdPct || 0));
+    const startBal = days[0].startBalance;
+    const endBal = days[days.length - 1].endBalance;
+    const totRoi = startBal > 0 ? (totNet / startBal) * 100 : 0;
+    rows.push([
+      'TOPLAM / GENEL',
+      totTrades,
+      totWins,
+      totLosses,
+      totBe,
+      `"%${st.winRate}"`,
+      st.profitFactor,
+      `"${totNet.toFixed(2)}"`,
+      `"%${totRoi.toFixed(2)}"`,
+      totR.toFixed(2),
+      `"${st.bestTradeUsd}"`,
+      st.bestTradeSym,
+      `"${st.worstTradeUsd}"`,
+      st.worstTradeSym,
+      `"${st.avgWinUsd}"`,
+      `"${st.avgLossUsd}"`,
+      `"${maxMfe.toFixed(2)}"`,
+      `"%${maxDayDd.toFixed(2)}"`,
+      `"${startBal.toFixed(2)}"`,
+      `"${endBal.toFixed(2)}"`,
+      `"${st.peakBalance}"`,
+      `"${Math.min(...days.map(d => d.dayLowBalance)).toFixed(2)}"`
+    ].join(';'));
+  }
+
+  return header + rows.join('\n') + (rows.length ? '\n' : '');
+}
+
 function extraTradeCsvCells(trade) {
+  const an = computeTradeAnalytics(trade);
   return [
     csvNum(trade.margin, 2, ['', '']),
     csvNum(trade.leverage, 0),
@@ -1149,7 +1389,14 @@ function extraTradeCsvCells(trade) {
     csvNum(trade.btc5mExit, 2, ['%', '']),
     csvNum(trade.btc15mExit, 2, ['%', '']),
     csvNum(trade.balanceAfter, 2, ['', '']),
-    csvNum(trade.oppositePnl, 2, ['', ''])
+    csvNum(trade.oppositePnl, 2, ['', '']),
+    `"${an.dayTr}"`,
+    csvNum(an.mfeUsd, 2, ['', '']),
+    csvNum(an.maeUsd, 2, ['', '']),
+    csvNum(an.netR, 2),
+    csvNum(an.mfeR, 2),
+    `"${an.btcRegimeEntry || '-'}"`,
+    csvNum(an.btc24hEntry, 2, ['%', ''])
   ];
 }
 
@@ -1170,7 +1417,14 @@ const EXTRA_CSV_HEADER = [
   'BTC 5m Çıkış (%)',
   'BTC 15m Çıkış (%)',
   'Kasa Sonrası ($)',
-  'Ters PnL ($)'
+  'Ters PnL ($)',
+  'Gün (TR)',
+  'Max Kâr ($)',
+  'Max Zarar ($)',
+  'Net R',
+  'MFE R',
+  'BTC Rejimi',
+  'BTC 24s (%)'
 ];
 
 function rewriteCsvFile() {
@@ -4375,7 +4629,10 @@ async function scanLoop() {
           takerBuyRatio: Number(sig.taker.toFixed(1)),
           signal: isBbSig ? '🧲 BB DÖNÜŞ' : (isRejSig ? '📐 EMA20 REDDİ' : (isSctSig ? '🎯 TREND SCOUT' : (isSctLSig ? '🟢 BULL SCOUT' : (isHdSig ? '🕵️ GİZLİ DAĞITIM' : (isDonSig ? '📉 DONCHIAN' : (side === "LONG" ? "🐋🚀 BALİNA BOĞA" : "🐋🩸 BALİNA AYI")))))),
           btc5mEntry: btc5mNumeric,
-          btc15mEntry: btc15mNumeric
+          btc15mEntry: btc15mNumeric,
+          btcRegimeEntry: btcRegNow,
+          btc24hEntry: Number(btc24hNow.toFixed(2)),
+          riskUsd: effectiveRiskUsd
         };
 
         scanEntryCandidates.push({
@@ -4976,7 +5233,18 @@ function closeTrade(pos, exitReason) {
     btc5mExit: Number(btc5mNumeric.toFixed(3)),
     btc15mExit: Number(btc15mNumeric.toFixed(3)),
     balanceAfter: Number(balance.toFixed(2)),
-    oppositePnl: pos.oppositePnl != null ? pos.oppositePnl : null
+    oppositePnl: pos.oppositePnl != null ? pos.oppositePnl : null,
+    closeTimeMs: now,
+    mfeUsd: Number(((margin * leverage) * ((pos.mfe || 0) / 100)).toFixed(2)),
+    maeUsd: Number((-Math.abs((margin * leverage) * ((pos.mae || 0) / 100))).toFixed(2)),
+    riskUsd: pos.riskUsd != null ? Number(pos.riskUsd) : (pos.slPct != null ? Number(((margin * leverage) * ((Number(pos.slPct) + 0.09) / 100)).toFixed(2)) : null),
+    netR: (() => {
+      const rUsd = pos.riskUsd != null ? Number(pos.riskUsd) : (pos.slPct != null ? ((margin * leverage) * ((Number(pos.slPct) + 0.09) / 100)) : 0);
+      return rUsd > 0 ? Number((totalTradePnl / rUsd).toFixed(2)) : null;
+    })(),
+    mfeR: (pos.slPct != null && Number(pos.slPct) > 0) ? Number(((pos.mfe || 0) / Number(pos.slPct)).toFixed(2)) : null,
+    btcRegimeEntry: pos.btcRegimeEntry || null,
+    btc24hEntry: pos.btc24hEntry != null ? Number(pos.btc24hEntry) : null
   };
 
   history.unshift(tradeRecord);
@@ -5014,6 +5282,28 @@ function getStats() {
   const peak = getPeakBalance();
   const ddPct = peak > 0 ? (((peak - balance) / peak) * 100).toFixed(1) : "0.0";
 
+  let grossWinUsd = 0, grossLossUsd = 0;
+  let bestTrade = null, worstTrade = null;
+  for (const h of history) {
+    const p = Number(h.pnl) || 0;
+    if (p > 0.05) grossWinUsd += p;
+    else if (p < -0.05) grossLossUsd += Math.abs(p);
+    if (!bestTrade || p > bestTrade.pnl) bestTrade = { pnl: p, sym: h.symbol || '-' };
+    if (!worstTrade || p < worstTrade.pnl) worstTrade = { pnl: p, sym: h.symbol || '-' };
+  }
+  const profitFactor = grossLossUsd > 0 ? (grossWinUsd / grossLossUsd).toFixed(2) : (grossWinUsd > 0 ? '99.99' : '0.00');
+  const avgWinUsd = wins > 0 ? (grossWinUsd / wins).toFixed(2) : '0.00';
+  const avgLossUsd = losses > 0 ? (-(grossLossUsd / losses)).toFixed(2) : '0.00';
+
+  const dailyList = buildDailySummary(history);
+  const todayKey = istanbulDayKey();
+  const todayRec = dailyList.find(d => d.day === todayKey);
+  let bestDay = null, worstDay = null;
+  for (const d of dailyList) {
+    if (!bestDay || d.netPnl > bestDay.netPnl) bestDay = d;
+    if (!worstDay || d.netPnl < worstDay.netPnl) worstDay = d;
+  }
+
   return {
     balance: balance.toFixed(2),
     peakBalance: peak.toFixed(2),
@@ -5030,6 +5320,22 @@ function getStats() {
     breakevens,
     winRate,
     megaWins,
+    profitFactor,
+    avgWinUsd,
+    avgLossUsd,
+    bestTradeUsd: bestTrade ? bestTrade.pnl.toFixed(2) : '0.00',
+    bestTradeSym: bestTrade ? bestTrade.sym : '-',
+    worstTradeUsd: worstTrade ? worstTrade.pnl.toFixed(2) : '0.00',
+    worstTradeSym: worstTrade ? worstTrade.sym : '-',
+    todayPnl: todayRec ? todayRec.netPnl.toFixed(2) : '0.00',
+    todayRoi: todayRec ? todayRec.roiPct.toFixed(2) : '0.00',
+    todayTrades: todayRec ? todayRec.trades : 0,
+    todayWins: todayRec ? todayRec.wins : 0,
+    todayLosses: todayRec ? todayRec.losses : 0,
+    bestDayUsd: bestDay ? bestDay.netPnl.toFixed(2) : '0.00',
+    bestDayDate: bestDay ? bestDay.day : '-',
+    worstDayUsd: worstDay ? worstDay.netPnl.toFixed(2) : '0.00',
+    worstDayDate: worstDay ? worstDay.day : '-',
     botActive: isBotActive,
     activeCount: activePositions.length,
     uptimeMin: Math.floor((Date.now() - startTime) / 60000),
@@ -5145,6 +5451,7 @@ function formatExitReasonCompact(reason) {
 
 function serveDashboardHtml() {
   const stats = getStats();
+  const dailySummary = buildDailySummary(history);
   const gateSnap = engineSnapshot().gates || {};
   const gateEntryLbl = (gateSnap.entry || 'motor').length > 38
     ? (gateSnap.entry || '').slice(0, 36) + '…'
@@ -5830,6 +6137,25 @@ function serveDashboardHtml() {
           </div>
         </div>
 
+        <div class="perf-grid-4">
+          <div class="perf-mini-card" title="Bugün (TR) kapanan işlemlerin net kâr/zararı">
+            <span class="perf-mini-label">Bugün Net · <span id="stTodaySub">${stats.todayTrades} işl (${stats.todayWins}K/${stats.todayLosses}Z)</span></span>
+            <span class="perf-mini-val" id="stTodayPnl" style="color:${parseFloat(stats.todayPnl) >= 0 ? 'var(--green)' : 'var(--red)'};">${parseFloat(stats.todayPnl) >= 0 ? '+$' : '-$'}${Math.abs(parseFloat(stats.todayPnl)).toFixed(2)} (${parseFloat(stats.todayRoi) >= 0 ? '+' : ''}%${stats.todayRoi})</span>
+          </div>
+          <div class="perf-mini-card" title="Toplam brüt kâr / toplam brüt zarar oranı ve ortalama işlem">
+            <span class="perf-mini-label">PF · <span id="stAvgWinLoss">+$${stats.avgWinUsd} / -$${Math.abs(parseFloat(stats.avgLossUsd)).toFixed(2)}</span></span>
+            <span class="perf-mini-val" id="stProfitFactor" style="color:${parseFloat(stats.profitFactor) >= 1 ? 'var(--green)' : 'var(--red)'};">PF ${stats.profitFactor}</span>
+          </div>
+          <div class="perf-mini-card" title="Tek işlemde en yüksek net kazanç">
+            <span class="perf-mini-label">En İyi · <span id="stBestSym">${stats.bestTradeSym}</span></span>
+            <span class="perf-mini-val" id="stBestTrade" style="color:${parseFloat(stats.bestTradeUsd) >= 0 ? 'var(--green)' : 'var(--red)'};">${parseFloat(stats.bestTradeUsd) >= 0 ? '+$' : '-$'}${Math.abs(parseFloat(stats.bestTradeUsd)).toFixed(2)}</span>
+          </div>
+          <div class="perf-mini-card" title="Tek işlemde en yüksek net zarar">
+            <span class="perf-mini-label">En Kötü · <span id="stWorstSym">${stats.worstTradeSym}</span></span>
+            <span class="perf-mini-val" id="stWorstTrade" style="color:${parseFloat(stats.worstTradeUsd) < 0 ? 'var(--red)' : 'var(--green)'};">${parseFloat(stats.worstTradeUsd) >= 0 ? '+$' : '-$'}${Math.abs(parseFloat(stats.worstTradeUsd)).toFixed(2)}</span>
+          </div>
+        </div>
+
         <div class="sidebar-section-title">⚙️ RİSK & AYARLAR</div>
         <div class="param-grid-2x2">
           <div class="param-card">
@@ -5904,7 +6230,10 @@ function serveDashboardHtml() {
         </details>
 
         <div class="action-buttons-grid">
-          <a href="/api/download-csv" class="btn-action btn-secondary">📊 CSV İNDİR</a>
+          <a href="/api/download-csv" class="btn-action btn-secondary">📊 İŞLEM CSV</a>
+          <a href="/api/download-daily-csv" class="btn-action btn-secondary">📅 GÜNLÜK CSV</a>
+        </div>
+        <div style="margin-top:4px;">
           <button onclick="resetBalance()" class="btn-action btn-reset">🧹 SIFIRLA ($100)</button>
         </div>
       </div>
@@ -5950,6 +6279,34 @@ function serveDashboardHtml() {
             </tbody>
           </table>
         </div>
+
+        <!-- 📅 GÜNLÜK KÂR / ZARAR ÖZETİ -->
+        <details id="dailySummaryDetails" open style="margin-top:14px; background:var(--panel2); border:1px solid var(--border); border-radius:10px; padding:10px 12px;">
+          <summary style="cursor:pointer; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; list-style:none;">
+            <span style="font-size:12.5px; font-weight:800; color:var(--text);">📅 GÜNLÜK KÂR / ZARAR ÖZETİ (<span id="dailyDaysCount">${dailySummary.length}</span> GÜN)</span>
+            <a href="/api/download-daily-csv" onclick="event.stopPropagation();" class="btn-action btn-secondary" style="width:auto; padding:3px 9px; font-size:10px;">📥 Günlük Excel (CSV)</a>
+          </summary>
+          <div class="table-container" style="margin-top:8px; margin-bottom:0; max-height:260px; overflow:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Gün (TR)</th>
+                  <th>İşlem (K/Z)</th>
+                  <th>WR %</th>
+                  <th>PF</th>
+                  <th>Günlük Net</th>
+                  <th>En İyi İşlem</th>
+                  <th>En Kötü İşlem</th>
+                  <th>Gün İçi DD</th>
+                  <th>Gün Sonu Kasa</th>
+                </tr>
+              </thead>
+              <tbody id="dailySummaryTbody">
+                ${renderDailySummaryRows(dailySummary)}
+              </tbody>
+            </table>
+          </div>
+        </details>
 
         <!-- TAMAMLANAN MOONSHOT GEÇMİŞİ -->
         <h2 style="margin-top:14px;">
@@ -6580,6 +6937,69 @@ function serveDashboardHtml() {
         document.getElementById("stWinRate").innerText = '%' + data.stats.winRate;
         document.getElementById("stWinsLosses").innerText = data.stats.wins + 'K / ' + data.stats.losses + 'Z';
         document.getElementById("stMega").innerText = data.stats.megaWins + ' Adet';
+        const fmtSgnUsd = function(v) { const n = Number(v) || 0; return (n >= 0 ? '+$' : '-$') + Math.abs(n).toFixed(2); };
+        const tdPnlEl = document.getElementById("stTodayPnl");
+        if (tdPnlEl && data.stats.todayPnl !== undefined) {
+          const tdv = parseFloat(data.stats.todayPnl) || 0;
+          const tdr = parseFloat(data.stats.todayRoi) || 0;
+          tdPnlEl.innerText = fmtSgnUsd(tdv) + ' (' + (tdr >= 0 ? '+' : '') + '%' + data.stats.todayRoi + ')';
+          tdPnlEl.style.color = tdv >= 0 ? 'var(--green)' : 'var(--red)';
+        }
+        const tdSubEl = document.getElementById("stTodaySub");
+        if (tdSubEl && data.stats.todayTrades !== undefined) {
+          tdSubEl.innerText = data.stats.todayTrades + ' işl (' + data.stats.todayWins + 'K/' + data.stats.todayLosses + 'Z)';
+        }
+        const pfEl = document.getElementById("stProfitFactor");
+        if (pfEl && data.stats.profitFactor !== undefined) {
+          pfEl.innerText = 'PF ' + data.stats.profitFactor;
+          pfEl.style.color = parseFloat(data.stats.profitFactor) >= 1 ? 'var(--green)' : 'var(--red)';
+        }
+        const avgEl = document.getElementById("stAvgWinLoss");
+        if (avgEl && data.stats.avgWinUsd !== undefined) {
+          avgEl.innerText = '+$' + data.stats.avgWinUsd + ' / -$' + Math.abs(parseFloat(data.stats.avgLossUsd) || 0).toFixed(2);
+        }
+        const bestEl = document.getElementById("stBestTrade");
+        if (bestEl && data.stats.bestTradeUsd !== undefined) {
+          const bv = parseFloat(data.stats.bestTradeUsd) || 0;
+          bestEl.innerText = fmtSgnUsd(bv);
+          bestEl.style.color = bv >= 0 ? 'var(--green)' : 'var(--red)';
+        }
+        const bestSymEl = document.getElementById("stBestSym");
+        if (bestSymEl && data.stats.bestTradeSym) bestSymEl.innerText = data.stats.bestTradeSym;
+        const worstEl = document.getElementById("stWorstTrade");
+        if (worstEl && data.stats.worstTradeUsd !== undefined) {
+          const wv = parseFloat(data.stats.worstTradeUsd) || 0;
+          worstEl.innerText = fmtSgnUsd(wv);
+          worstEl.style.color = wv < 0 ? 'var(--red)' : 'var(--green)';
+        }
+        const worstSymEl = document.getElementById("stWorstSym");
+        if (worstSymEl && data.stats.worstTradeSym) worstSymEl.innerText = data.stats.worstTradeSym;
+        if (Array.isArray(data.dailySummary)) {
+          const dcEl = document.getElementById("dailyDaysCount");
+          if (dcEl) dcEl.innerText = data.dailySummary.length;
+          const dtBody = document.getElementById("dailySummaryTbody");
+          if (dtBody) {
+            if (data.dailySummary.length === 0) {
+              dtBody.innerHTML = '<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:14px;">Henüz günlük kayıt oluşmadı.</td></tr>';
+            } else {
+              dtBody.innerHTML = data.dailySummary.map(function(d) {
+                const pos = Number(d.netPnl) >= 0;
+                const roiPos = Number(d.roiPct) >= 0;
+                return '<tr>'
+                  + '<td style="font-weight:800;font-family:\'JetBrains Mono\';">' + d.day + '</td>'
+                  + '<td>' + d.trades + ' <span style="color:var(--muted);font-size:10px;">(' + d.wins + 'K/' + d.losses + 'Z)</span></td>'
+                  + '<td style="font-weight:700;">%' + Number(d.winRate).toFixed(1) + '</td>'
+                  + '<td style="font-weight:800;color:' + (Number(d.pf) >= 1 ? 'var(--green)' : 'var(--red)') + ';">' + Number(d.pf).toFixed(2) + '</td>'
+                  + '<td style="font-weight:900;color:' + (pos ? 'var(--green)' : 'var(--red)') + ';">' + fmtSgnUsd(d.netPnl) + ' <span style="font-size:10px;">(' + (roiPos ? '+' : '') + '%' + Number(d.roiPct).toFixed(1) + ')</span></td>'
+                  + '<td style="color:' + (Number(d.maxWinUsd) >= 0 ? 'var(--green)' : 'var(--red)') + ';font-weight:700;">' + fmtSgnUsd(d.maxWinUsd) + ' <span style="color:var(--muted);font-size:10px;">' + (d.maxWinSym || '') + '</span></td>'
+                  + '<td style="color:' + (Number(d.maxLossUsd) < 0 ? 'var(--red)' : 'var(--green)') + ';font-weight:700;">' + fmtSgnUsd(d.maxLossUsd) + ' <span style="color:var(--muted);font-size:10px;">' + (d.maxLossSym || '') + '</span></td>'
+                  + '<td style="color:var(--amber);font-weight:700;">-%' + Number(d.intradayDdPct).toFixed(1) + '</td>'
+                  + '<td style="font-weight:800;font-family:\'JetBrains Mono\';">$' + Number(d.endBalance).toFixed(2) + '</td>'
+                  + '</tr>';
+              }).join('');
+            }
+          }
+        }
         const liveSt = document.getElementById("liveStatus");
         if (liveSt) {
           const on = data.stats.botActive !== false;
@@ -7145,6 +7565,33 @@ function renderActiveRows(positions) {
   }).join('');
 }
 
+function renderDailySummaryRows(days) {
+  if (!days || days.length === 0) {
+    return '<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:14px;">Henüz günlük kayıt oluşmadı.</td></tr>';
+  }
+  const fmtSgnUsd = (v) => {
+    const n = Number(v) || 0;
+    return `${n >= 0 ? '+$' : '-$'}${Math.abs(n).toFixed(2)}`;
+  };
+  return days.map(d => {
+    const pos = Number(d.netPnl) >= 0;
+    const roiPos = Number(d.roiPct) >= 0;
+    return `
+      <tr>
+        <td style="font-weight:800;font-family:'JetBrains Mono';">${escapeHtml(d.day)}</td>
+        <td>${d.trades} <span style="color:var(--muted);font-size:10px;">(${d.wins}K/${d.losses}Z)</span></td>
+        <td style="font-weight:700;">%${Number(d.winRate).toFixed(1)}</td>
+        <td style="font-weight:800;color:${Number(d.pf) >= 1 ? 'var(--green)' : 'var(--red)'};">${Number(d.pf).toFixed(2)}</td>
+        <td style="font-weight:900;color:${pos ? 'var(--green)' : 'var(--red)'};">${fmtSgnUsd(d.netPnl)} <span style="font-size:10px;">(${roiPos ? '+' : ''}%${Number(d.roiPct).toFixed(1)})</span></td>
+        <td style="color:${Number(d.maxWinUsd) >= 0 ? 'var(--green)' : 'var(--red)'};font-weight:700;">${fmtSgnUsd(d.maxWinUsd)} <span style="color:var(--muted);font-size:10px;">${escapeHtml(d.maxWinSym || '')}</span></td>
+        <td style="color:${Number(d.maxLossUsd) < 0 ? 'var(--red)' : 'var(--green)'};font-weight:700;">${fmtSgnUsd(d.maxLossUsd)} <span style="color:var(--muted);font-size:10px;">${escapeHtml(d.maxLossSym || '')}</span></td>
+        <td style="color:var(--amber);font-weight:700;">-%${Number(d.intradayDdPct).toFixed(1)}</td>
+        <td style="font-weight:800;font-family:'JetBrains Mono';">$${Number(d.endBalance).toFixed(2)}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
 function renderHistoryRows(hist) {
   if (!hist || hist.length === 0) {
     return '<tr><td colspan="10" style="text-align:center;color:var(--muted);padding:18px;">Henüz tamamlanan işlem geçmişi bulunmuyor.</td></tr>';
@@ -7540,6 +7987,7 @@ const server = http.createServer(async (req, res) => {
       settings: getSettingsPayload(),
       settingsCustomized: settingsCustomized,
       report: buildTradeReport(),
+      dailySummary: buildDailySummary(history),
       teamStatus: engineSnapshot(),
       dynamic: DYNAMIC,
       pingStats: pingStats,
@@ -7880,10 +8328,27 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (pathname === '/api/daily-summary') {
+    const days = buildDailySummary(history);
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ ok: true, count: days.length, days, stats: getStats() }, null, 2));
+    return;
+  }
+
+  if (pathname === '/api/download-daily-csv') {
+    const csvBody = buildDailySummaryCsv(history);
+    const buf = Buffer.from(csvBody, 'utf8');
+    res.writeHead(200, {
+      'Content-Type': 'text/csv; charset=utf-8',
+      'Content-Disposition': 'attachment; filename="moonshot_daily_summary.csv"',
+      'Content-Length': buf.length
+    });
+    res.end(buf);
+    return;
+  }
+
   if (pathname === '/api/download-csv') {
-    if (!fs.existsSync(CSV_FILE)) {
-      rewriteCsvFile();
-    }
+    rewriteCsvFile();
     const stat = fs.statSync(CSV_FILE);
     res.writeHead(200, {
       'Content-Type': 'text/csv; charset=utf-8',
