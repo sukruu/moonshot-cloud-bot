@@ -66,6 +66,16 @@ let DYNAMIC = {
 
 let userRisk = { maxSlots: 16, marginPerTrade: 6 };
 let circuitOn = false;
+let circuitRecoveryArmed = false; // 🛡️ Histerezis: -%25 DD sonrası toparlanmada -%25..-%18 arası 0.75x kademeli geçiş (ani 2x sıçrama tuzağını önler!)
+
+function getCircuitRiskMult() {
+  if (circuitOn) return 0.50;
+  const initial = Number(CONFIG.initialBalance) || 100;
+  const peak = Math.max(getPeakBalance(), initial, balance);
+  const dd = peak > 0 ? (peak - balance) / peak : 0;
+  if (circuitRecoveryArmed && dd >= 0.18) return 0.75;
+  return 1.0;
+}
 
 function getDynamicMargin() {
   if (circuitOn) {
@@ -92,20 +102,26 @@ function applyCircuitBreaker() {
     const nextSlots = Math.min(userRisk.maxSlots || 16, 10);
     const changed = !circuitOn || CONFIG.maxSlots !== nextSlots || CONFIG.marginPerTrade !== nextMargin;
     circuitOn = true;
+    circuitRecoveryArmed = true;
     CONFIG.maxSlots = nextSlots;
     CONFIG.marginPerTrade = nextMargin;
     DYNAMIC.mode = 'DEFENSIVE_SNIPER';
     if (changed) {
-      addLog(`🛑 Devre kesici (-%25 DD): kasa $${balance.toFixed(2)}, zirveden -%${(dd * 100).toFixed(1)}. Slot ${nextSlots}, risk yarıya düşürüldü.`, 'RISK');
+      addLog(`🛑 Devre kesici (-%25 DD): kasa $${balance.toFixed(2)}, zirveden -%${(dd * 100).toFixed(1)}. Slot ${nextSlots}, risk yarıya (%50) düşürüldü.`, 'RISK');
     }
     return;
   }
+  const wasCircuit = circuitOn;
   circuitOn = false;
+  if (!profitGuard) circuitRecoveryArmed = false;
   const dynamicMargin = getDynamicMargin();
   if (profitGuard) {
     CONFIG.maxSlots = Math.min(userRisk.maxSlots || 16, 12);
     CONFIG.marginPerTrade = dynamicMargin;
     DYNAMIC.mode = 'MARSCOIN_15M_WHALE';
+    if (wasCircuit && circuitRecoveryArmed) {
+      addLog(`🛡️ Kademeli devre kesici çıkışı (-%${(dd * 100).toFixed(1)} DD): kasa $${balance.toFixed(2)} ➔ Risk %50 ➔ %75 kademesine alındı (tam %100 risk -%18 DD üstünde açılır).`, 'RISK');
+    }
   } else {
     CONFIG.maxSlots = userRisk.maxSlots || 16;
     CONFIG.marginPerTrade = dynamicMargin;
@@ -117,6 +133,8 @@ function engineSnapshot() {
   return {
     mode: DYNAMIC.mode,
     circuit: circuitOn,
+    circuitRecoveryArmed,
+    circuitRiskMult: getCircuitRiskMult(),
     liveSlots: CONFIG.maxSlots,
     liveMargin: CONFIG.marginPerTrade,
     userSlots: userRisk.maxSlots,
@@ -125,7 +143,7 @@ function engineSnapshot() {
       entry: 'V11.7 Shield-15m Pro · Gerçek 15m · BB/REJ 2.2R + Balina(No-BE) + Scout(Ayı<E100·24s<0%) · 60dk + 72s LPP Karantina',
       book: 'defter fiyatı',
       judge: 'açık',
-      flow: 'V11.7 Rejim + BTC 15m/24s + Funding Squeeze (≤-%0.10) + 72s Karantina (Risk %1.4 · 2.2R TP · Gece %20 · -%25 DD · Gist)',
+      flow: 'V11.7 Rejim + BTC 15m/24s + Funding (≤-%0.10) + 72s LPP + Kademeli DD (%50→%75→%100 · Çift Kesintisiz Gece %20)',
       freqai: 'kapalı',
       funding: 'açık (Short ≤ -%0.10 kalkan)',
       team: 'kapalı'
@@ -748,6 +766,7 @@ function initStorage() {
       coinCooldowns = saved.coinCooldowns || {};
       coinLossCount = saved.coinLossCount || {};
       dailyArchive = (saved.dailyArchive && typeof saved.dailyArchive === 'object') ? saved.dailyArchive : {};
+      circuitRecoveryArmed = Boolean(saved.circuitRecoveryArmed);
       resetEpoch = saved.resetEpoch || 0;
     } else {
       balance = CONFIG.initialBalance;
@@ -957,6 +976,7 @@ function buildCloudBackupPayload() {
     coinCooldowns,
     coinLossCount,
     dailyArchive,
+    circuitRecoveryArmed,
     history: history.slice(0, 500)
   };
 }
@@ -1071,6 +1091,7 @@ async function restoreFromCloudVault() {
     coinCooldowns = (body.coinCooldowns && typeof body.coinCooldowns === 'object') ? body.coinCooldowns : {};
     coinLossCount = (body.coinLossCount && typeof body.coinLossCount === 'object') ? body.coinLossCount : {};
     dailyArchive = (body.dailyArchive && typeof body.dailyArchive === 'object') ? body.dailyArchive : {};
+    circuitRecoveryArmed = Boolean(body.circuitRecoveryArmed);
     if (body.resetEpoch) resetEpoch = body.resetEpoch;
     if (body.initialBalance && !isNaN(body.initialBalance)) CONFIG.initialBalance = parseFloat(body.initialBalance);
     if (body.balance !== undefined && !isNaN(body.balance)) {
@@ -1084,7 +1105,7 @@ async function restoreFromCloudVault() {
     try { fs.writeFileSync(HISTORY_FILE, JSON.stringify(history.slice(0, 500), null, 2), 'utf8'); } catch (e) {}
     rewriteCsvFile();
     try {
-      fs.writeFileSync(STATE_FILE, JSON.stringify({ balance, activePositions, coinCooldowns, coinLossCount, dailyArchive, resetEpoch, savedAt: Date.now() }, null, 2), 'utf8');
+      fs.writeFileSync(STATE_FILE, JSON.stringify({ balance, activePositions, coinCooldowns, coinLossCount, dailyArchive, circuitRecoveryArmed, resetEpoch, savedAt: Date.now() }, null, 2), 'utf8');
     } catch (e) {}
     try { runCourtSession(); } catch (e) {}
     applyCircuitBreaker();
@@ -1109,6 +1130,7 @@ function persistState() {
       coinCooldowns,
       coinLossCount,
       dailyArchive,
+      circuitRecoveryArmed,
       resetEpoch,
       savedAt: Date.now()
     }, null, 2), 'utf8');
@@ -3958,6 +3980,7 @@ async function runHistoricalReplay(hours = 72, maxCoins = 120, opts = {}) {
             barCoreCount.set(ev.candleTs, (barCoreCount.get(ev.candleTs) || 0) + 1);
           }
         }
+        let cbArmedReplay = false;
         for (const ev of workingEvents) {
           if (!ev.botApproved) continue;
           const evEntryTs = ev.candleTs + (15 * 60 * 1000);
@@ -3968,9 +3991,11 @@ async function runHistoricalReplay(hours = 72, maxCoins = 120, opts = {}) {
           }
           const curDdReplay = peak > 0 ? ((peak - bal) / peak) : 0;
           const severeReplay = bal < 35 || curDdReplay >= 0.25;
+          if (severeReplay) cbArmedReplay = true;
+          else if (curDdReplay < 0.18) cbArmedReplay = false;
           const profitGuardReplay = !severeReplay && curDdReplay >= 0.18;
           const liveSlotsReplay = severeReplay ? Math.min(replaySlots, 10) : (profitGuardReplay ? Math.min(replaySlots, 12) : replaySlots);
-          const circMultReplay = severeReplay ? 0.50 : 1.0;
+          const circMultReplay = severeReplay ? 0.50 : ((cbArmedReplay && curDdReplay >= 0.18) ? 0.75 : 1.0);
           const liveMaxAuxSlots = Math.max(1, liveSlotsReplay >= 12 ? (liveSlotsReplay - 2) : (liveSlotsReplay >= 6 ? (liveSlotsReplay - 2) : Math.min(3, liveSlotsReplay - 1)));
           const liveMaxSameSide = liveSlotsReplay >= 14 ? Math.min(12, liveSlotsReplay - 4) : (liveSlotsReplay >= 6 ? (liveSlotsReplay - 2) : (liveSlotsReplay >= 4 ? 3 : liveSlotsReplay));
           const liveMaxRejSlots = Math.max(2, Math.min(7, Math.floor(liveSlotsReplay * 0.45)));
@@ -3996,8 +4021,9 @@ async function runHistoricalReplay(hours = 72, maxCoins = 120, opts = {}) {
           const slPctEst = ev.slPct;
           const sessionMult = getSessionRiskMult(evEntryTs);
           if (sessionMult <= 0) continue;
-          // V11.0 True-15m Pro: Gerçek orantılı eşit risk + -%25 DD devre kesici (slot + risk canlıyla birebir)!
-          const rawRiskUsd = Math.max(0.35, bal * (replayRiskPct / 100) * (ev.riskMult || 1.0) * sessionMult * circMultReplay);
+          // V11.7 Pro: Gerçek orantılı eşit risk + çift kesintisiz kademeli devre kesici (canlıyla %100 birebir)!
+          const guardMultReplay = Math.min(sessionMult, circMultReplay);
+          const rawRiskUsd = Math.max(0.35, bal * (replayRiskPct / 100) * (ev.riskMult || 1.0) * guardMultReplay);
           const reqNominal = rawRiskUsd / ((slPctEst + 0.09) / 100);
           const reqMargin = reqNominal / replayLev;
           const bookedMargin = openSlots.reduce((acc, pSlot) => acc + (pSlot.margin || 0), 0);
@@ -4706,14 +4732,15 @@ async function scanLoop() {
 
         if (activePositions.length >= CONFIG.maxSlots) continue;
 
-        // 🚀 V10.4 EQUAL-RISK PRO: Gerçek orantılı risk ($1.50 / $4.00 taban hatası kaldırıldı · her SL aynı $ riski alır!)
+        // 🚀 V11.7 EQUAL-RISK PRO: Çift kesintisiz gece/DD koruması (Math.min) + kademeli devre kesici çıkışı (%50 ➔ %75 ➔ %100)!
         const tradeSlPct = Number((sig.slPctOverride || Math.max(1.00, Math.min(2.80, sig.atr15 * 1.50))).toFixed(2));
         const cfgRiskPct = Math.max(1.0, Math.min(10.0, Number(CONFIG.riskPct) || 1.4));
         const sessionRiskMult = getSessionRiskMult(now);
         if (sessionRiskMult <= 0) continue;
-        const engineRiskMult = (Number(sig.riskMult) || 1.0) * sessionRiskMult;
-        const equityRiskUsd = Math.max(0.35, Number((balance * (cfgRiskPct / 100) * engineRiskMult).toFixed(2)));
-        const targetRiskUsd = circuitOn ? Math.max(0.25, Number((equityRiskUsd * 0.50).toFixed(2))) : equityRiskUsd;
+        const cbRiskMult = getCircuitRiskMult();
+        const guardRiskMult = Math.min(sessionRiskMult, cbRiskMult);
+        const engineRiskMult = (Number(sig.riskMult) || 1.0) * guardRiskMult;
+        const targetRiskUsd = Math.max(0.35, Number((balance * (cfgRiskPct / 100) * engineRiskMult).toFixed(2)));
         const effectiveStopCostPct = tradeSlPct + 0.09;
         const targetNominal = targetRiskUsd / (effectiveStopCostPct / 100);
         const levNow = Math.max(5, Math.min(40, Number(CONFIG.leverage) || 15));
@@ -8512,6 +8539,7 @@ const server = http.createServer(async (req, res) => {
     DYNAMIC.vol3hMin = 0.8;
     DYNAMIC.candidateSlice = 220;
     circuitOn = false;
+    circuitRecoveryArmed = false;
     isBotActive = true;
     CONFIG.maxSlots = userRisk.maxSlots;
     CONFIG.marginPerTrade = userRisk.marginPerTrade;
