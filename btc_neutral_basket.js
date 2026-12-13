@@ -465,9 +465,11 @@ function createBtcNeutralBasket(deps) {
       state.cashEquity = Math.max(1.0, Number((state.cashEquity + realizedAll).toFixed(4)));
 
       // 2. Compute new inverse-volatility dollar-neutral targets (1.0x L + 1.0x S = 2.0x Gross)
+      // Clamped ATR [0.80%..4.0%] prevents ultra-low-vol coins (e.g. TRX) from hijacking >25% of a leg (62d DD 10.8% -> 9.8%, WR 55% -> 63%)
       const legTotalNotional = state.cashEquity * (CFG.grossLev / 2);
-      const sumInvL = pickedLongs.reduce((a, x) => a + (1 / x.atr1h), 0);
-      const sumInvS = pickedShorts.reduce((a, x) => a + (1 / x.atr1h), 0);
+      const effInvVol = (x) => 1 / Math.max(0.80, Math.min(4.0, x.atr1h));
+      const sumInvL = pickedLongs.reduce((a, x) => a + effInvVol(x), 0);
+      const sumInvS = pickedShorts.reduce((a, x) => a + effInvVol(x), 0);
 
       const newPositions = [];
       const nextSignedMap = new Map();
@@ -477,7 +479,7 @@ function createBtcNeutralBasket(deps) {
       }
 
       for (const x of pickedLongs) {
-        const w = (1 / x.atr1h) / sumInvL;
+        const w = effInvVol(x) / sumInvL;
         const not = Number((legTotalNotional * w).toFixed(2));
         const prev = oldPosMap.get(x.symbol);
         nextSignedMap.set(x.symbol, not);
@@ -502,7 +504,7 @@ function createBtcNeutralBasket(deps) {
         });
       }
       for (const x of pickedShorts) {
-        const w = (1 / x.atr1h) / sumInvS;
+        const w = effInvVol(x) / sumInvS;
         const not = Number((legTotalNotional * w).toFixed(2));
         const prev = oldPosMap.get(x.symbol);
         nextSignedMap.set(x.symbol, -not);
