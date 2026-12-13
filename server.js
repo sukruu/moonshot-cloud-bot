@@ -29,6 +29,22 @@ try {
   if (typeof judgeMod.resetCourtSession === 'function') resetCourtSession = judgeMod.resetCourtSession;
 } catch (e) {}
 
+let neutralBasket = null;
+try {
+  const { createBtcNeutralBasket } = require('./btc_neutral_basket');
+  neutralBasket = createBtcNeutralBasket({
+    dataDir: DATA_DIR,
+    fetchBinance: (u) => fetchBinance(u),
+    isTradableCryptoSymbol: (s) => isTradableCryptoSymbol(s),
+    refreshExchangeInfoFilter: () => refreshExchangeInfoFilter(),
+    getV118Balance: () => balance,
+    onStateChanged: () => scheduleCloudBackup(false),
+    addMainLog: (m, t) => addLog(m, t)
+  });
+} catch (e) {
+  console.error('BTC-Nötr Sepet modülü yüklenemedi:', e && e.message);
+}
+
 // --- EKRAN 1 BİREBİR AYARLARI (MARSCOIN V11.6 SHIELD-15M PRO — GERÇEK BİNANCE 15M · 2.2R TP · 60DK ZARAR SOĞUMA · BTC 15M/24S KALKANI · NO-BE RUNNER · GİST BULUT YEDEK) ---
 let CONFIG = {
   initialBalance: 100.0,     // Bakiye 100 Dolar
@@ -792,6 +808,7 @@ function initStorage() {
     rebuildCoinLossHistory();
     try { runCourtSession(); } catch (e) {}
     rewriteCsvFile();
+    if (neutralBasket) { try { neutralBasket.init(); } catch (e) {} }
   } catch (err) {
     addLog(`Dosya okuma: ${err.message}`, 'WARN');
   }
@@ -977,6 +994,7 @@ function buildCloudBackupPayload() {
     coinLossCount,
     dailyArchive,
     circuitRecoveryArmed,
+    neutralBasket: neutralBasket ? neutralBasket.exportState() : null,
     history: history.slice(0, 500)
   };
 }
@@ -984,7 +1002,8 @@ function buildCloudBackupPayload() {
 async function pushToCloudVault(forceEmpty = false) {
   const cfg = getCloudVaultConfig();
   if (!cfg.enabled || cloudVaultState.bootRestoring) return { ok: false, skipped: true };
-  const isEmptyFresh = history.length === 0 && activePositions.length === 0 && Math.abs(balance - (CONFIG.initialBalance || 100)) < 0.01;
+  const nbHasData = Boolean(neutralBasket && neutralBasket.getPublicStatus().stats.rebalanceCount > 0);
+  const isEmptyFresh = !nbHasData && history.length === 0 && activePositions.length === 0 && Math.abs(balance - (CONFIG.initialBalance || 100)) < 0.01;
   if (isEmptyFresh && !forceEmpty) return { ok: false, skipped: true, reason: 'empty_guard' };
   if (cloudVaultState.inFlight) {
     cloudVaultState.pending = true;
@@ -1092,6 +1111,9 @@ async function restoreFromCloudVault() {
     coinLossCount = (body.coinLossCount && typeof body.coinLossCount === 'object') ? body.coinLossCount : {};
     dailyArchive = (body.dailyArchive && typeof body.dailyArchive === 'object') ? body.dailyArchive : {};
     circuitRecoveryArmed = Boolean(body.circuitRecoveryArmed);
+    if (neutralBasket && body.neutralBasket && typeof body.neutralBasket === 'object') {
+      try { neutralBasket.importState(body.neutralBasket); } catch (e) {}
+    }
     if (body.resetEpoch) resetEpoch = body.resetEpoch;
     if (body.initialBalance && !isNaN(body.initialBalance)) CONFIG.initialBalance = parseFloat(body.initialBalance);
     if (body.balance !== undefined && !isNaN(body.balance)) {
@@ -6481,6 +6503,7 @@ function serveDashboardHtml() {
   <div class="container">
     <div class="tabs">
       <button class="tab-btn active" id="tabLive" onclick="switchView('liveView')">📡 1. CANLI SİMÜLASYON</button>
+      <button class="tab-btn" id="tabNeutral" onclick="switchView('neutralBasketView')" style="color:#a78bfa;">⚖️ 2. BTC-NÖTR SEPET LAB</button>
       <button class="tab-btn" id="tabRadar" onclick="switchView('scanner15mView')" style="color:#38bdf8;">⏪ 3. 15DK REPLAY & EXCEL AKTARICI</button>
     </div>
 
@@ -6767,6 +6790,102 @@ function serveDashboardHtml() {
       </div>
     </div>
 
+    <div id="neutralBasketView" style="display:none; width:100%; margin-top:8px;">
+      <div class="panel" style="width:100%; max-width:100%; margin-bottom:12px;">
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:10px;">
+          <div>
+            <h2 style="margin:0; color:#a78bfa;">⚖️ BTC-NÖTR CROSS-SECTIONAL MOMENTUM SEPETİ (M7_K10 · BAĞIMSIZ $100 LAB)</h2>
+            <div style="font-size:12px; color:var(--muted); margin-top:4px;">
+              <b>V11.8</b>'den %100 bağımsız <b>$100 sanal kasa</b> · <b>7g Volatilite-Ayarlı Momentum</b> (En Güçlü <b>10 LONG</b> + En Zayıf <b>10 SHORT</b> · Ters-Volatilite · <b>2x Brüt = 1x L + 1x S</b> · Net BTC ≈ $0) · <b>1.6x Tampon</b> · Tek Koin <b>-%15 Acil Stop</b> · Gerçek 8s Funding.
+            </div>
+            <div id="nbMetaLine" style="font-size:11px; color:var(--muted); margin-top:4px;">Durum yükleniyor...</div>
+          </div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+            <button class="theme-toggle-btn" id="btnNbRebalance" onclick="triggerNeutralRebalance()" style="background:rgba(167,139,250,0.18);border-color:rgba(167,139,250,0.5);color:#c4b5fd;">🔄 Şimdi Rebalance Et</button>
+            <button class="theme-toggle-btn" id="btnNbToggle" onclick="toggleNeutralBot()">⏸️ Duraklat</button>
+            <a href="/api/neutral/download-csv" class="theme-toggle-btn" style="text-decoration:none;background:rgba(34,197,94,0.14);border-color:rgba(34,197,94,0.45);color:var(--green);">📥 Sepet CSV</a>
+            <button class="theme-toggle-btn" id="btnNbReset" onclick="resetNeutralLab()" style="background:rgba(239,68,68,0.12);border-color:rgba(239,68,68,0.4);color:var(--red);">🗑️ $100 Sıfırla</button>
+          </div>
+        </div>
+
+        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(175px, 1fr)); gap:8px; margin-top:12px;">
+          <div class="perf-mini-card" style="padding:10px;">
+            <span class="perf-mini-label">SEPET KASASI (ANLIK)</span>
+            <span class="perf-mini-val" id="nbEquity" style="font-size:18px;">$100.00</span>
+            <span id="nbTotalRoi" style="font-size:11px; color:var(--muted);">+$0.00 (%0.00)</span>
+          </div>
+          <div class="perf-mini-card" style="padding:10px;">
+            <span class="perf-mini-label">MAX DD / ANLIK DD</span>
+            <span class="perf-mini-val" id="nbMaxDd" style="font-size:16px; color:var(--amber);">%0.00</span>
+            <span id="nbCurDd" style="font-size:11px; color:var(--muted);">Anlık: %0.00 · Zirve: $100.00</span>
+          </div>
+          <div class="perf-mini-card" style="padding:10px;">
+            <span class="perf-mini-label">NET BTC MARUZİYETİ</span>
+            <span class="perf-mini-val" id="nbNetExp" style="font-size:16px; color:#a78bfa;">$0.00</span>
+            <span id="nbLegsNotional" style="font-size:11px; color:var(--muted);">L: $0 / S: $0</span>
+          </div>
+          <div class="perf-mini-card" style="padding:10px;">
+            <span class="perf-mini-label">LONG vs SHORT KÂR</span>
+            <span class="perf-mini-val" id="nbLongShortPnl" style="font-size:14px;">L: +$0 · S: +$0</span>
+            <span id="nbRebStats" style="font-size:11px; color:var(--muted);">0 Rebalance · 0 Acil Stop</span>
+          </div>
+          <div class="perf-mini-card" style="padding:10px;">
+            <span class="perf-mini-label">8S FUNDİNG & KOMİSYON</span>
+            <span class="perf-mini-val" id="nbFundFee" style="font-size:14px;">+$0.00 / -$0.00</span>
+            <span id="nbMarginUsed" style="font-size:11px; color:var(--muted);">Teminat: $0 (5x)</span>
+          </div>
+          <div class="perf-mini-card" style="padding:10px; border:1px solid rgba(167,139,250,0.45); background:rgba(167,139,250,0.08);">
+            <span class="perf-mini-label" style="color:#c4b5fd;">🤝 50/50 BİRLEŞİK PORTFÖY</span>
+            <span class="perf-mini-val" id="nbComb5050" style="font-size:17px;">$100.00 (%0.00)</span>
+            <span id="nbCombBreakdown" style="font-size:10.5px; color:var(--muted);">V11.8: %0.0 · Sepet: %0.0</span>
+          </div>
+        </div>
+      </div>
+
+      <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(420px, 1fr)); gap:12px; margin-bottom:12px;">
+        <div class="panel" style="width:100%; max-width:100%;">
+          <h2 style="margin:0 0 8px 0; color:var(--green);">🟢 LONG BACAĞI (<span id="nbLongCnt">0</span> Lider Altcoin)</h2>
+          <div style="overflow-x:auto;">
+            <table>
+              <thead>
+                <tr><th>#</th><th>Koin</th><th>7g %</th><th>Skor</th><th>Ağ.%</th><th>Nom($)</th><th>Giriş / Anlık</th><th>PnL ($ / %)</th><th>Fund</th></tr>
+              </thead>
+              <tbody id="tbodyNbLongs"><tr><td colspan="9" style="text-align:center;color:var(--muted);padding:14px;">İlk rebalance bekleniyor...</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="panel" style="width:100%; max-width:100%;">
+          <h2 style="margin:0 0 8px 0; color:var(--red);">🔴 SHORT BACAĞI (<span id="nbShortCnt">0</span> Zayıf Altcoin)</h2>
+          <div style="overflow-x:auto;">
+            <table>
+              <thead>
+                <tr><th>#</th><th>Koin</th><th>7g %</th><th>Skor</th><th>Ağ.%</th><th>Nom($)</th><th>Giriş / Anlık</th><th>PnL ($ / %)</th><th>Fund</th></tr>
+              </thead>
+              <tbody id="tbodyNbShorts"><tr><td colspan="9" style="text-align:center;color:var(--muted);padding:14px;">İlk rebalance bekleniyor...</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(420px, 1fr)); gap:12px;">
+        <div class="panel" style="width:100%; max-width:100%;">
+          <h2 style="margin:0 0 8px 0;">🔄 GÜNLÜK REBALANCE GEÇMİŞİ</h2>
+          <div style="overflow-x:auto; max-height:280px;">
+            <table>
+              <thead>
+                <tr><th>#</th><th>Tarih</th><th>Tetik</th><th>Kasa</th><th>Dönem</th><th>Devir</th><th>Kom.</th><th>Korunan</th></tr>
+              </thead>
+              <tbody id="tbodyNbReb"><tr><td colspan="8" style="text-align:center;color:var(--muted);padding:14px;">Henüz rebalance kaydı yok.</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="panel" style="width:100%; max-width:100%;">
+          <h2 style="margin:0 0 8px 0;">📜 SEPET LOGLARI & ACİL STOPLAR</h2>
+          <div id="nbLogBox" style="max-height:280px; overflow-y:auto; font-size:11px; line-height:1.45; font-family:monospace; color:var(--muted);">Sepet logu bekleniyor...</div>
+        </div>
+      </div>
+    </div>
+
     <div id="scanner15mView" style="display:none; width:100%; margin-top:8px;">
       <!-- ⏪ TÜM BİNANCE GEÇMİŞ REPLAY & LONG vs SHORT EXCEL AKTARICI -->
       <div class="panel" style="border:1px solid rgba(56,189,248,0.35);">
@@ -6858,16 +6977,139 @@ function serveDashboardHtml() {
     let replaySubTab = 'trades';
     function switchView(id) {
       var live = document.getElementById('liveView');
+      var neutral = document.getElementById('neutralBasketView');
       var radar = document.getElementById('scanner15mView');
       if (live) live.style.display = id === 'liveView' ? '' : 'none';
+      if (neutral) neutral.style.display = id === 'neutralBasketView' ? 'block' : 'none';
       if (radar) radar.style.display = id === 'scanner15mView' ? 'block' : 'none';
       var tabLive = document.getElementById('tabLive');
+      var tabNeutral = document.getElementById('tabNeutral');
       var tabRadar = document.getElementById('tabRadar');
       if (tabLive) tabLive.classList.toggle('active', id === 'liveView');
+      if (tabNeutral) tabNeutral.classList.toggle('active', id === 'neutralBasketView');
       if (tabRadar) tabRadar.classList.toggle('active', id === 'scanner15mView');
       if (id === 'scanner15mView' && !replayCache && !replayActiveJobId) {
         loadReplay(false);
       }
+      if (id === 'neutralBasketView') {
+        fetch('/api/neutral/status').then(function(r){ return r.json(); }).then(function(d){ renderNeutralBasket(d); }).catch(function(){});
+      }
+    }
+    function renderNeutralBasket(nb) {
+      if (!nb || !nb.stats) return;
+      var s = nb.stats, c = nb.combined || {};
+      var setTxt = function(id, txt, clr) {
+        var el = document.getElementById(id);
+        if (!el) return;
+        el.innerText = txt;
+        if (clr) el.style.color = clr;
+      };
+      var meta = (nb.active ? '🟢 AKTİF' : '⏸️ DURAKLATILDI') +
+        (nb.isRebalancing ? ' · ⏳ Rebalance çalışıyor...' : '') +
+        ' · Son Rebalance: ' + (nb.lastRebalanceStr || '-') +
+        (nb.nextRebalanceMin > 0 ? (' · Sonraki: ' + Math.floor(nb.nextRebalanceMin / 60) + 's ' + (nb.nextRebalanceMin % 60) + 'dk') : '') +
+        (nb.lastError ? (' · ⚠️ ' + nb.lastError) : '');
+      setTxt('nbMetaLine', meta);
+      var btnT = document.getElementById('btnNbToggle');
+      if (btnT) btnT.innerText = nb.active ? '⏸️ Duraklat' : '▶️ Devam Et';
+      var btnR = document.getElementById('btnNbRebalance');
+      if (btnR) { btnR.disabled = !!nb.isRebalancing; btnR.innerText = nb.isRebalancing ? '⏳ Taranıyor...' : '🔄 Şimdi Rebalance Et'; }
+
+      setTxt('nbEquity', '$' + Number(s.equity).toFixed(2), s.totalPnlUsd >= 0 ? 'var(--green)' : 'var(--red)');
+      setTxt('nbTotalRoi', (s.totalPnlUsd >= 0 ? '+$' : '-$') + Math.abs(s.totalPnlUsd).toFixed(2) + ' (' + (s.totalRoiPct >= 0 ? '+' : '') + '%' + Number(s.totalRoiPct).toFixed(2) + ')', s.totalPnlUsd >= 0 ? 'var(--green)' : 'var(--red)');
+      setTxt('nbMaxDd', '%' + Number(s.maxDdPct).toFixed(2));
+      setTxt('nbCurDd', 'Anlık: %' + Number(s.currentDdPct).toFixed(2) + ' · Zirve: $' + Number(s.peakEquity).toFixed(2));
+      setTxt('nbNetExp', (s.netExposureUsd >= 0 ? '+$' : '-$') + Math.abs(s.netExposureUsd).toFixed(2));
+      setTxt('nbLegsNotional', 'L: $' + Number(s.longNotionalUsd).toFixed(1) + ' / S: $' + Number(s.shortNotionalUsd).toFixed(1));
+      setTxt('nbLongShortPnl', 'L: ' + fmtUsdSign(s.longTotalUsd) + ' · S: ' + fmtUsdSign(s.shortTotalUsd));
+      setTxt('nbRebStats', s.rebalanceCount + ' Reb (' + s.rebalanceWins + 'K/' + s.rebalanceLosses + 'Z) · ' + s.emergencyStops + ' Acil Stop');
+      setTxt('nbFundFee', (s.totalFundingUsd >= 0 ? '+$' : '-$') + Math.abs(s.totalFundingUsd).toFixed(3) + ' / -$' + Number(s.totalFeeUsd).toFixed(2));
+      setTxt('nbMarginUsed', 'Teminat: $' + Number(s.marginUsedUsd).toFixed(1) + ' (5x güvenli)');
+      setTxt('nbComb5050', '$' + Number(c.comb5050Eq || 100).toFixed(2) + ' (' + ((c.comb5050Pct || 0) >= 0 ? '+' : '') + '%' + Number(c.comb5050Pct || 0).toFixed(2) + ')', (c.comb5050Pct || 0) >= 0 ? 'var(--green)' : 'var(--red)');
+      setTxt('nbCombBreakdown', 'V11.8: ' + ((c.v118Pct || 0) >= 0 ? '+' : '') + '%' + Number(c.v118Pct || 0).toFixed(2) + ' · Sepet: ' + ((c.basketPct || 0) >= 0 ? '+' : '') + '%' + Number(c.basketPct || 0).toFixed(2));
+      setTxt('nbLongCnt', String(s.longCount || 0));
+      setTxt('nbShortCnt', String(s.shortCount || 0));
+
+      var renderSide = function(tbodyId, side) {
+        var tb = document.getElementById(tbodyId);
+        if (!tb) return;
+        var rows = (nb.positions || []).filter(function(p){ return p.side === side; });
+        if (!rows.length) {
+          tb.innerHTML = '<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:14px;">Açık ' + side + ' pozisyon yok.</td></tr>';
+          return;
+        }
+        tb.innerHTML = rows.map(function(p, idx) {
+          var clr = (p.pnlUsd || 0) >= 0 ? 'var(--green)' : 'var(--red)';
+          var symShort = String(p.symbol || '').replace('USDT', '');
+          var keptBadge = p.kept ? ' <span style="font-size:9px;padding:1px 4px;border-radius:4px;background:rgba(167,139,250,0.2);color:#c4b5fd;">K</span>' : '';
+          return '<tr>' +
+            '<td>' + (idx + 1) + '</td>' +
+            '<td><b>' + symShort + '</b>' + keptBadge + '</td>' +
+            '<td style="color:' + ((p.ret7d || 0) >= 0 ? 'var(--green)' : 'var(--red)') + ';">' + ((p.ret7d || 0) >= 0 ? '+' : '') + Number(p.ret7d || 0).toFixed(1) + '%</td>' +
+            '<td>' + Number(p.score || 0).toFixed(1) + '</td>' +
+            '<td>%' + Number(p.weightPct || 0).toFixed(0) + '</td>' +
+            '<td>$' + Number(p.notional || 0).toFixed(1) + '</td>' +
+            '<td style="font-size:10px;">' + radarNum(p.entryPrice) + ' ➔ ' + radarNum(p.currentPrice) + '</td>' +
+            '<td style="color:' + clr + ';font-weight:700;">' + fmtUsdSign(p.pnlUsd) + ' (' + ((p.pnlPct || 0) >= 0 ? '+' : '') + Number(p.pnlPct || 0).toFixed(1) + '%)</td>' +
+            '<td style="font-size:10px;color:' + ((p.fundingUsd || 0) >= 0 ? 'var(--green)' : 'var(--red)') + ';">' + ((p.fundingUsd || 0) >= 0 ? '+' : '') + Number(p.fundingUsd || 0).toFixed(3) + '</td>' +
+          '</tr>';
+        }).join('');
+      };
+      renderSide('tbodyNbLongs', 'LONG');
+      renderSide('tbodyNbShorts', 'SHORT');
+
+      var tbReb = document.getElementById('tbodyNbReb');
+      if (tbReb) {
+        var rh = nb.rebalanceHistory || [];
+        if (!rh.length) {
+          tbReb.innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:14px;">Henüz rebalance kaydı yok.</td></tr>';
+        } else {
+          tbReb.innerHTML = rh.map(function(r) {
+            var clr = (r.periodPnl || 0) >= 0 ? 'var(--green)' : 'var(--red)';
+            return '<tr>' +
+              '<td>#' + r.id + '</td>' +
+              '<td style="font-size:10px;">' + r.time + '</td>' +
+              '<td>' + r.trigger + '</td>' +
+              '<td>$' + Number(r.equityAfter).toFixed(2) + '</td>' +
+              '<td style="color:' + clr + ';font-weight:700;">' + fmtUsdSign(r.periodPnl) + ' (' + ((r.periodPct || 0) >= 0 ? '+' : '') + Number(r.periodPct || 0).toFixed(1) + '%)</td>' +
+              '<td>%' + Number(r.turnoverPct || 0).toFixed(0) + '</td>' +
+              '<td>-$' + Number(r.feeUsd || 0).toFixed(2) + '</td>' +
+              '<td>' + (r.keptCount || 0) + '/' + ((r.longsCount || 0) + (r.shortsCount || 0)) + '</td>' +
+            '</tr>';
+          }).join('');
+        }
+      }
+      var lg = document.getElementById('nbLogBox');
+      if (lg) {
+        var logsArr = nb.logs || [];
+        lg.innerHTML = logsArr.length ? logsArr.map(function(l) {
+          var cL = l.type === 'RISK' || l.type === 'WARN' ? 'var(--red)' : (l.type === 'TRADE' ? 'var(--green)' : 'var(--muted)');
+          return '<div style="padding:3px 0;border-bottom:1px solid var(--border);color:' + cL + ';">[' + l.time + '] ' + l.msg + '</div>';
+        }).join('') : 'Henüz log yok.';
+      }
+    }
+    async function triggerNeutralRebalance() {
+      var btn = document.getElementById('btnNbRebalance');
+      if (btn) { btn.disabled = true; btn.innerText = '⏳ Taranıyor...'; }
+      try {
+        await fetch('/api/neutral/rebalance', { method: 'POST' });
+        var st = await fetch('/api/neutral/status').then(function(r){ return r.json(); });
+        renderNeutralBasket(st);
+      } catch (e) {}
+      if (btn) { btn.disabled = false; btn.innerText = '🔄 Şimdi Rebalance Et'; }
+    }
+    async function toggleNeutralBot() {
+      try {
+        var st = await fetch('/api/neutral/toggle', { method: 'POST' }).then(function(r){ return r.json(); });
+        renderNeutralBasket(st);
+      } catch (e) {}
+    }
+    async function resetNeutralLab() {
+      if (!confirm('BTC-Nötr Sepet $100 sanal laboratuvarını sıfırlamak istiyor musun? (V11.8 kasasına dokunmaz)')) return;
+      try {
+        var st = await fetch('/api/neutral/reset', { method: 'POST' }).then(function(r){ return r.json(); });
+        renderNeutralBasket(st);
+      } catch (e) {}
     }
     function radarNum(p) {
       var n = Number(p) || 0;
@@ -7338,6 +7580,7 @@ function serveDashboardHtml() {
         syncSettings(data.settings, data.settingsCustomized);
         if (data.whatsapp) syncWhatsAppUi(data.whatsapp);
         if (data.cloudVault) syncCloudVaultUi(data.cloudVault);
+        if (data.neutralBasket) renderNeutralBasket(data.neutralBasket);
 
         // Performans & İstatistikler
         document.getElementById("stBalance").innerText = '$' + data.stats.balance;
@@ -8440,6 +8683,7 @@ const server = http.createServer(async (req, res) => {
       btcRegime: liveBtcRegime,
       whatsapp: getWhatsAppPublicState(),
       cloudVault: getCloudVaultPublicState(),
+      neutralBasket: neutralBasket ? neutralBasket.getPublicStatus() : null,
       feed: {
         book: bookFeed,
         futuresSymbols: [...symbolFeed.values()].filter(v => v === 'futures').length,
@@ -8785,6 +9029,45 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (pathname === '/api/neutral/status') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(neutralBasket ? neutralBasket.getPublicStatus() : { ok: false, error: 'Modül aktif değil' }));
+    return;
+  }
+
+  if (pathname === '/api/neutral/rebalance' && req.method === 'POST') {
+    const out = neutralBasket ? await neutralBasket.rebalanceNow('MANUAL') : { ok: false, error: 'Modül aktif değil' };
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(out));
+    return;
+  }
+
+  if (pathname === '/api/neutral/toggle' && req.method === 'POST') {
+    const out = neutralBasket ? neutralBasket.toggleActive() : { ok: false };
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(out));
+    return;
+  }
+
+  if (pathname === '/api/neutral/reset' && req.method === 'POST') {
+    const out = neutralBasket ? neutralBasket.resetLab() : { ok: false };
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(out));
+    return;
+  }
+
+  if (pathname === '/api/neutral/download-csv') {
+    const csvBody = neutralBasket ? neutralBasket.buildCsvExport() : '\uFEFFTip\n';
+    const buf = Buffer.from(csvBody, 'utf8');
+    res.writeHead(200, {
+      'Content-Type': 'text/csv; charset=utf-8',
+      'Content-Disposition': 'attachment; filename="moonshot_btc_neutral_basket.csv"',
+      'Content-Length': buf.length
+    });
+    res.end(buf);
+    return;
+  }
+
   if (pathname === '/api/daily-summary') {
     const days = buildDailySummary(history);
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -8876,6 +9159,11 @@ const server = http.createServer(async (req, res) => {
     setInterval(scanLoop, CONFIG.scanIntervalMs);
     setInterval(fastRiskLoop, CONFIG.riskIntervalMs);
     setInterval(updateRadar, CONFIG.radarIntervalMs);
+    if (neutralBasket) {
+      setTimeout(() => { neutralBasket.tickScheduler().catch(() => {}); }, 8000);
+      setInterval(() => { neutralBasket.tickScheduler().catch(() => {}); }, 30000);
+      setInterval(() => { neutralBasket.updateMarkToMarket().catch(() => {}); }, 5000);
+    }
 
     // ☁️ 10 Dakikalık Bulut Yedek Güvenlik Senkronu
     setInterval(() => {
