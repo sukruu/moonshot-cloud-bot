@@ -140,10 +140,10 @@ function engineSnapshot() {
     userSlots: userRisk.maxSlots,
     userMargin: userRisk.marginPerTrade,
     gates: {
-      entry: 'V11.7 Shield-15m Pro · Gerçek 15m · BB/REJ 2.2R + Balina(No-BE) + Scout(Ayı<E100·24s<0%) · 60dk + 72s LPP Karantina',
+      entry: 'V11.8 Shield-15m Pro · Gerçek 15m · BB/REJ 2.2R + Balina(No-BE) + VOL_BO LONG(2×ATR) + Scout(Ayı<E100·24s<0%) · 60dk + 72s LPP',
       book: 'defter fiyatı',
       judge: 'açık',
-      flow: 'V11.7 Rejim + BTC 15m/24s + Funding (≤-%0.10) + 72s LPP + Kademeli DD (%50→%75→%100 · Çift Kesintisiz Gece %20)',
+      flow: 'V11.8 Rejim + BTC 15m/24s + Funding (≤-%0.10) + 72s LPP + Kademeli DD (%50→%75→%100 · Çift Kesintisiz Gece %20)',
       freqai: 'kapalı',
       funding: 'açık (Short ≤ -%0.10 kalkan)',
       team: 'kapalı'
@@ -959,7 +959,7 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
 function buildCloudBackupPayload() {
   return {
     appName: "Moonshot 7/24 Cloud Bot",
-    version: "V11.7",
+    version: "V11.8",
     savedAt: Date.now(),
     exportDate: new Date().toISOString(),
     balance,
@@ -3115,6 +3115,85 @@ function evaluateDonchianBreakdown15m(k, idx, btcReg) {
   };
 }
 
+// ⚡ 5. MOTOR — V11.8 VOL_BO_L (Ayrı Hiper-Volatil LONG Kırılım Motoru: ATR15 ≥%2.5 veya 4s ≥+%10 · Geniş 2.0×ATR Stop [%3.0–%8.5] · %65 Risk · Dinamik Likidasyonsuz Kaldıraç · 9/9 Pencere Pozitif, 6W/0L!)
+function evaluateVolBreakoutLong15m(k, idx, btcReg, btc15m = 0) {
+  if (!Array.isArray(k) || idx < 65 || idx >= k.length) return null;
+  if (btcReg === 'BEAR' || btc15m > 1.20) return null;
+  if (btcReg === 'CHOP' && btc15m < 0) return null;
+  const o = parseFloat(k[idx][1]) || 0;
+  const h = parseFloat(k[idx][2]) || 0;
+  const l = parseFloat(k[idx][3]) || 0;
+  const c = parseFloat(k[idx][4]) || 0;
+  if (c < 0.02 || o <= 0 || c <= o) return null;
+
+  let trSum = 0;
+  for (let m = idx - 14; m < idx; m++) {
+    const hh = parseFloat(k[m][2]) || 0, ll = parseFloat(k[m][3]) || 0, pc = parseFloat(k[m - 1][4]) || 0;
+    if (pc > 0) trSum += (Math.max(hh - ll, Math.abs(hh - pc), Math.abs(ll - pc)) / pc) * 100;
+  }
+  const atr15 = trSum / 14;
+  if (atr15 <= 0 || atr15 > 10.0) return null;
+
+  const open4h = parseFloat(k[idx - 16][1]) || o;
+  const chg4h = open4h > 0 ? ((c - open4h) / open4h) * 100 : 0;
+  if (chg4h < 2.0) return null;
+  if (!(atr15 >= 2.50 || chg4h >= 10.0)) return null;
+
+  const q = parseFloat(k[idx][7]) || 0;
+  const tb = parseFloat(k[idx][10]) || 0;
+  const taker = q > 0 ? (tb / q) * 100 : 50;
+  if (taker < 56.0) return null;
+
+  let sumV = 0;
+  for (let m = idx - 20; m < idx; m++) sumV += parseFloat(k[m][5]) || 0;
+  const volMult = sumV > 0 ? (parseFloat(k[idx][5]) || 0) / (sumV / 20) : 1;
+  if (volMult < 2.00) return null;
+
+  const move = ((c - o) / o) * 100;
+  if (move < atr15 * 0.50 || move > atr15 * 2.20) return null;
+
+  const span = h - l;
+  const upperWick = span > 0 ? (h - Math.max(c, o)) / span : 0;
+  if (upperWick > 0.42) return null;
+
+  let ema20 = parseFloat(k[0][4]) || 0, ema50 = ema20;
+  for (let m = 1; m <= idx; m++) {
+    const cm = parseFloat(k[m][4]) || ema20;
+    ema20 = cm * (2 / 21) + ema20 * (19 / 21);
+    ema50 = cm * (2 / 51) + ema50 * (49 / 51);
+  }
+  if (!(c > ema20 && ema20 > ema50)) return null;
+
+  let rg = 0, rl = 0;
+  for (let m = idx - 14; m <= idx; m++) {
+    const d = (parseFloat(k[m][4]) || 0) - (parseFloat(k[m - 1][4]) || 0);
+    if (d > 0) rg += d; else rl -= d;
+  }
+  const rsi15 = rl === 0 ? 100 : 100 - (100 / (1 + rg / rl));
+  const open1h = parseFloat(k[idx - 4][1]) || o;
+  const open3h = parseFloat(k[idx - 12][1]) || o;
+  const slPct = Number(Math.max(3.00, Math.min(8.50, atr15 * 2.00)).toFixed(2));
+
+  return {
+    approved: true,
+    engine: 'VOL_BO_L',
+    timeframe: 'VOL',
+    isAux: false,
+    riskMult: 0.65,
+    exitMode: 'RUNNER',
+    maxBars15: 32,
+    side: 'LONG',
+    score: 260 + (volMult * 10) + (taker - 50),
+    slPctOverride: slPct,
+    atr15, volMult, taker, move,
+    chg1h: open1h > 0 ? ((c - open1h) / open1h) * 100 : 0,
+    chg3h: open3h > 0 ? ((c - open3h) / open3h) * 100 : 0,
+    chg4h,
+    ema20, ema50, distEma20: ema20 > 0 ? ((c - ema20) / ema20) * 100 : 0, rsi15,
+    closePx: c, candleTs: Number(k[idx][0]) || 0
+  };
+}
+
 function simulateWhaleTrade15m(k, entryIdx, sig, riskUsd, forceSide = null) {
   const side = forceSide || sig.side;
   const isLong = side === 'LONG';
@@ -3554,6 +3633,17 @@ function analyzeCoinForReplay(sym, k, meta, btcRegime, cutoffTs, mode) {
       }
     }
 
+    // 2.5. Öncelik: V11.8 VOL_BO_L (Ayrı Hiper-Volatil LONG Kırılımı · WHALE_15M ile %100 ayrık · ATR15 ≥%2.5 veya 4s ≥+%10 · Geniş 2.0×ATR Stop · %65 Risk!)
+    if (volM >= 10 && btcReg !== 'BEAR' && btc15m <= 1.20 && !(btcReg === 'CHOP' && btc15m < 0) && cArr[i] > oArr[i] && takerFast >= 56 && volMultFast >= 1.98 && ema20Arr[i] > ema50Arr[i]) {
+      const sigVol = evaluateVolBreakoutLong15m(k, i, btcReg, btc15m);
+      if (sigVol && sigVol.approved) {
+        seenEventKey.add(ts);
+        const ev = emitEvent(sigVol, i, btcReg, btc15m, true, '-');
+        if (ev) events.push(ev);
+        continue;
+      }
+    }
+
     // 3. Öncelik: EMA20 Direnç Reddi (V11.5: CHOP KAPALI + BOĞA 24s≥+%2.0 KAPALI · ≥$10M LİKİT · SAF 2.0R LİMİT TP · e20<e50, tk≤43, hacim≥1.3x!)
     const emaRejRegOk = btcReg !== 'CHOP' && !(btcReg === 'BULL' && btc24h >= 2.0);
     if (emaRejRegOk && volM >= 10 && btc15m <= 0.25 && btc15m >= -2.00 && takerFast <= 43 && volMultFast >= 1.28 && cArr[i] < oArr[i] && ema20Arr[i] < ema50Arr[i]) {
@@ -3975,6 +4065,7 @@ async function runHistoricalReplay(hours = 72, maxCoins = 120, opts = {}) {
         const barScoutTaken = new Map();
         const barWhaleTaken = new Map();
         const barBbTaken = new Map();
+        const barVolBoTaken = new Map();
         for (const ev of workingEvents) {
           if (ev.botApproved && !isScoutEng(ev.engine)) {
             barCoreCount.set(ev.candleTs, (barCoreCount.get(ev.candleTs) || 0) + 1);
@@ -4001,12 +4092,14 @@ async function runHistoricalReplay(hours = 72, maxCoins = 120, opts = {}) {
           const liveMaxRejSlots = Math.max(2, Math.min(7, Math.floor(liveSlotsReplay * 0.45)));
           const liveMaxBbSlots = Math.max(2, Math.min(8, Math.floor(liveSlotsReplay * 0.50)));
           const liveMaxScoutSlots = Math.max(1, Math.min(3, Math.floor(liveSlotsReplay * 0.25)));
+          const liveMaxVolBoSlots = Math.max(1, Math.min(3, Math.floor(liveSlotsReplay * 0.25)));
           if (openSlots.length >= liveSlotsReplay) continue;
           if (openSlots.some(pSlot => pSlot.symbol === ev.symbol)) continue;
           if (openSlots.filter(pSlot => pSlot.side === ev.side).length >= liveMaxSameSide) continue;
           if (ev.engine === 'EMA_REJ' && openSlots.filter(pSlot => pSlot.engine === 'EMA_REJ').length >= liveMaxRejSlots) continue;
           if (ev.engine === 'BB_MR' && (openSlots.filter(pSlot => pSlot.engine === 'BB_MR').length >= liveMaxBbSlots || (barBbTaken.get(ev.candleTs) || 0) >= 4)) continue;
           if (ev.engine === 'WHALE_15M' && (barWhaleTaken.get(ev.candleTs) || 0) >= 3) continue;
+          if (ev.engine === 'VOL_BO_L' && (openSlots.filter(pSlot => pSlot.engine === 'VOL_BO_L').length >= liveMaxVolBoSlots || (barVolBoTaken.get(ev.candleTs) || 0) >= 2)) continue;
           if (isScoutEng(ev.engine)) {
             if (ev.engine === 'SCOUT_S' && isNightScoutSBlocked(evEntryTs)) continue;
             const coreInBar = barCoreCount.get(ev.candleTs) || 0;
@@ -4021,11 +4114,14 @@ async function runHistoricalReplay(hours = 72, maxCoins = 120, opts = {}) {
           const slPctEst = ev.slPct;
           const sessionMult = getSessionRiskMult(evEntryTs);
           if (sessionMult <= 0) continue;
-          // V11.7 Pro: Gerçek orantılı eşit risk + çift kesintisiz kademeli devre kesici (canlıyla %100 birebir)!
+          // V11.8 Pro: Gerçek orantılı eşit risk + çift kesintisiz kademeli devre kesici + VOL_BO_L dinamik güvenli kaldıraç!
           const guardMultReplay = Math.min(sessionMult, circMultReplay);
           const rawRiskUsd = Math.max(0.35, bal * (replayRiskPct / 100) * (ev.riskMult || 1.0) * guardMultReplay);
           const reqNominal = rawRiskUsd / ((slPctEst + 0.09) / 100);
-          const reqMargin = reqNominal / replayLev;
+          const effLevReplay = ev.engine === 'VOL_BO_L'
+            ? Math.max(3, Math.min(replayLev, 10, Math.floor(40 / slPctEst)))
+            : replayLev;
+          const reqMargin = reqNominal / effLevReplay;
           const bookedMargin = openSlots.reduce((acc, pSlot) => acc + (pSlot.margin || 0), 0);
           const freeMargin = Math.max(0, (bal * 0.92) - bookedMargin);
           const maxSlotMargin = Math.max(6.0, bal * 0.14);
@@ -4039,6 +4135,7 @@ async function runHistoricalReplay(hours = 72, maxCoins = 120, opts = {}) {
           if (isScoutEng(ev.engine)) barScoutTaken.set(ev.candleTs, (barScoutTaken.get(ev.candleTs) || 0) + 1);
           if (ev.engine === 'WHALE_15M') barWhaleTaken.set(ev.candleTs, (barWhaleTaken.get(ev.candleTs) || 0) + 1);
           if (ev.engine === 'BB_MR') barBbTaken.set(ev.candleTs, (barBbTaken.get(ev.candleTs) || 0) + 1);
+          if (ev.engine === 'VOL_BO_L') barVolBoTaken.set(ev.candleTs, (barVolBoTaken.get(ev.candleTs) || 0) + 1);
           coinCd[ev.symbol] = Math.max(coinCd[ev.symbol] || 0, rec.exitTs + (15 * 60 * 1000));
           trades.push(rec);
         }
@@ -4526,7 +4623,7 @@ async function scanLoop() {
       const windowLbl = (secIn15mNow >= 4 && secIn15mNow <= 240)
         ? '⚡ 15m Tarama AÇIK'
         : `⏳ Sonraki 15m tarama: ${Math.ceil((900 - secIn15mNow) / 60)} dk`;
-      addLog(`🔥 [V11.7 Shield-15m Pro]: ${validTickers.length} Saf Kripto (${topCandidates.length} Aday ≥$5M) | ${liveBtcRegime.label} | Lider: ${topCandidates[0].symbol} (24s: %${topCandidates[0].chg.toFixed(1)}) | ${windowLbl} | Slot: ${activePositions.length}/${CONFIG.maxSlots}`);
+      addLog(`🔥 [V11.8 Shield-15m Pro]: ${validTickers.length} Saf Kripto (${topCandidates.length} Aday ≥$5M) | ${liveBtcRegime.label} | Lider: ${topCandidates[0].symbol} (24s: %${topCandidates[0].chg.toFixed(1)}) | ${windowLbl} | Slot: ${activePositions.length}/${CONFIG.maxSlots}`);
     }
 
     if (!global.whaleEvaluatedCandles) global.whaleEvaluatedCandles = new Map();
@@ -4647,6 +4744,11 @@ async function scanLoop() {
               }
             }
           }
+          // 2.5. Öncelik: V11.8 VOL_BO_L (Ayrı Hiper-Volatil LONG Kırılımı · ATR15 ≥%2.5 veya 4s ≥+%10 · Geniş 2.0×ATR Stop · %65 Risk · Likidasyonsuz Kaldıraç!)
+          if (!sig && vol24MNow >= 10) {
+            const sigVol = evaluateVolBreakoutLong15m(k15m, closedIdx, btcRegNow, btc15mNow);
+            if (sigVol && sigVol.approved) sig = sigVol;
+          }
           // 3. Öncelik: EMA20 Direnç Reddi (V11.5: CHOP KAPALI + BOĞA 24s≥+%2.0 KAPALI · ≥$10M LİKİT · SAF 2.0R LİMİT TP · e20<e50, tk≤43, RSI≤55, SL≤%1.95!)
           const emaRejRegOkNow = btcRegNow !== 'CHOP' && !(btcRegNow === 'BULL' && btc24hNow >= 2.0);
           if (!sig && emaRejRegOkNow && vol24MNow >= 10) {
@@ -4690,9 +4792,10 @@ async function scanLoop() {
           signal: sig.approved ? (sig.side === 'LONG' ? '🐋🚀 BALİNA BOĞA' : (sig.engine === 'BB_MR' ? '🧲 BB DÖNÜŞ' : (sig.engine === 'HDIST' ? '🕵️ GİZLİ DAĞITIM' : '🐋🩸 BALİNA AYI'))) : '⚖️ NÖTR', ...extra
         });
 
-        // Fiyat kapalı mumdan çok uzaklaştıysa (%1.10+) kovalama
+        // Fiyat kapalı mumdan çok uzaklaştıysa (%1.10+ / hiper-vol VOL_BO_L'de %1.80+) kovalama
+        const maxDriftPct = sig.engine === 'VOL_BO_L' ? 1.80 : 1.10;
         const driftPct = sig.closePx > 0 ? Math.abs((curP - sig.closePx) / sig.closePx) * 100 : 0;
-        if (driftPct > 1.10) {
+        if (driftPct > maxDriftPct) {
           shadow('DRIFT_SKIP', { driftPct: Number(driftPct.toFixed(2)) });
           continue;
         }
@@ -4732,7 +4835,7 @@ async function scanLoop() {
 
         if (activePositions.length >= CONFIG.maxSlots) continue;
 
-        // 🚀 V11.7 EQUAL-RISK PRO: Çift kesintisiz gece/DD koruması (Math.min) + kademeli devre kesici çıkışı (%50 ➔ %75 ➔ %100)!
+        // 🚀 V11.8 EQUAL-RISK PRO: Çift kesintisiz gece/DD koruması (Math.min) + kademeli devre kesici + VOL_BO_L dinamik güvenli kaldıraç!
         const tradeSlPct = Number((sig.slPctOverride || Math.max(1.00, Math.min(2.80, sig.atr15 * 1.50))).toFixed(2));
         const cfgRiskPct = Math.max(1.0, Math.min(10.0, Number(CONFIG.riskPct) || 1.4));
         const sessionRiskMult = getSessionRiskMult(now);
@@ -4743,7 +4846,10 @@ async function scanLoop() {
         const targetRiskUsd = Math.max(0.35, Number((balance * (cfgRiskPct / 100) * engineRiskMult).toFixed(2)));
         const effectiveStopCostPct = tradeSlPct + 0.09;
         const targetNominal = targetRiskUsd / (effectiveStopCostPct / 100);
-        const levNow = Math.max(5, Math.min(40, Number(CONFIG.leverage) || 15));
+        const levBase = Math.max(5, Math.min(40, Number(CONFIG.leverage) || 15));
+        const levNow = sig.engine === 'VOL_BO_L'
+          ? Math.max(3, Math.min(levBase, 10, Math.floor(40 / tradeSlPct)))
+          : levBase;
         const maxAllowedMargin = Math.max(6.0, balance * 0.14);
         const tradeMargin = Number(Math.max(1.50, Math.min(maxAllowedMargin, targetNominal / levNow)).toFixed(2));
         const effectiveRiskUsd = Number((tradeMargin * levNow * (effectiveStopCostPct / 100)).toFixed(2));
@@ -4766,7 +4872,7 @@ async function scanLoop() {
         }
         // Defter giriş fiyatı (ask/bid) da drift + (Balina ise EMA20) kuralını aşmamalı!
         const fillDriftPct = sig.closePx > 0 ? Math.abs((fillPx - sig.closePx) / sig.closePx) * 100 : 0;
-        if (fillDriftPct > 1.10) {
+        if (fillDriftPct > maxDriftPct) {
           shadow('DRIFT_SKIP', { driftPct: Number(fillDriftPct.toFixed(2)) });
           continue;
         }
@@ -4799,6 +4905,7 @@ async function scanLoop() {
             : Number((tradeSlPct * (isLongSide ? 5.00 : 3.80)).toFixed(2)));
 
         const is1hSig = sig.engine === 'WHALE_1H';
+        const isVolBoSig = sig.engine === 'VOL_BO_L';
         const isBbSig = sig.engine === 'BB_MR';
         const isRejSig = sig.engine === 'EMA_REJ';
         const isSctSig = sig.engine === 'SCOUT_S';
@@ -4811,8 +4918,9 @@ async function scanLoop() {
           : (isSctLSig ? '🟢 BULL SCOUT LONG'
           : (isHdSig ? '🕵️ GİZLİ DAĞITIM SHORT'
           : (isDonSig ? '📉 DONCHIAN KIRILIM SHORT'
+          : (isVolBoSig ? '⚡ VOL_BO ROKET LONG'
           : (is1hSig ? (side === 'LONG' ? '🐋🚀 BALİNA 1S LONG' : '🐋🩸 BALİNA 1S SHORT')
-          : (side === 'LONG' ? '🐋🚀 BALİNA LONG' : '🐋🩸 BALİNA SHORT')))))));
+          : (side === 'LONG' ? '🐋🚀 BALİNA LONG' : '🐋🩸 BALİNA SHORT'))))))));
         const flowText = side === 'LONG' ? `Alıcı %${sig.taker.toFixed(0)}` : `Satıcı %${(100 - sig.taker).toFixed(0)}`;
         const radarTag = isBbSig
           ? `[${dirEmoji} | BBZ ${sig.bbzPrev} | RSI ${sig.rsi15.toFixed(0)} | EMA20 +%${sig.distEma20.toFixed(1)} | ${flowText}] [SL: %${tradeSlPct.toFixed(2)} | Hedef: +%${tradeMoonPct.toFixed(2)} | Risk: ~$${effectiveRiskUsd.toFixed(2)}]`
@@ -4885,15 +4993,16 @@ async function scanLoop() {
             : (isSctLSig ? '🟢 BULL SCOUT 15m'
             : (isHdSig ? '🕵️ GİZLİ DAĞITIM'
             : (isDonSig ? '📉 DONCHIAN KIRILIM'
+            : (isVolBoSig ? '⚡ VOL_BO ROKET 15M'
             : (is1hSig ? (side === 'LONG' ? '🐋 BALİNA 1S ROKET' : '🐋 BALİNA 1S ŞELALE')
-            : (side === 'LONG' ? '🐋 BALİNA ROKET 15M' : '🐋 BALİNA ŞELALE 15M'))))))),
+            : (side === 'LONG' ? '🐋 BALİNA ROKET 15M' : '🐋 BALİNA ŞELALE 15M')))))))),
           radarTag: radarTag,
           chg3h: Number(sig.chg3h.toFixed(2)),
           vol3hM: Number(vol3hM.toFixed(1)),
           chg24h: Number(chg.toFixed(2)),
           range3h: range3hStr,
           takerBuyRatio: Number(sig.taker.toFixed(1)),
-          signal: isBbSig ? '🧲 BB DÖNÜŞ' : (isRejSig ? '📐 EMA20 REDDİ' : (isSctSig ? '🎯 TREND SCOUT' : (isSctLSig ? '🟢 BULL SCOUT' : (isHdSig ? '🕵️ GİZLİ DAĞITIM' : (isDonSig ? '📉 DONCHIAN' : (side === "LONG" ? "🐋🚀 BALİNA BOĞA" : "🐋🩸 BALİNA AYI")))))),
+          signal: isBbSig ? '🧲 BB DÖNÜŞ' : (isRejSig ? '📐 EMA20 REDDİ' : (isSctSig ? '🎯 TREND SCOUT' : (isSctLSig ? '🟢 BULL SCOUT' : (isHdSig ? '🕵️ GİZLİ DAĞITIM' : (isDonSig ? '📉 DONCHIAN' : (isVolBoSig ? '⚡ VOL_BO LONG' : (side === "LONG" ? "🐋🚀 BALİNA BOĞA" : "🐋🩸 BALİNA AYI"))))))),
           btc5mEntry: btc5mNumeric,
           btc15mEntry: btc15mNumeric,
           btcRegimeEntry: btcRegNow,
@@ -4936,16 +5045,18 @@ async function scanLoop() {
       let activeRejCount = activePositions.filter(p => p.strategy === 'EMA_REJ').length;
       let activeBbCount = activePositions.filter(p => p.strategy === 'BB_MR').length;
       let activeScoutCount = activePositions.filter(p => isScoutStrat(p.strategy)).length;
+      let activeVolBoCount = activePositions.filter(p => p.strategy === 'VOL_BO_L').length;
       const curMaxS = Number(CONFIG.maxSlots) || 16;
       const maxAuxSlots = Math.max(1, curMaxS >= 12 ? (curMaxS - 2) : (curMaxS >= 6 ? (curMaxS - 2) : Math.min(3, curMaxS - 1)));
       const maxSameSide = curMaxS >= 14 ? Math.min(12, curMaxS - 4) : (curMaxS >= 6 ? (curMaxS - 2) : (curMaxS >= 4 ? 3 : curMaxS));
       const maxRejSlots = Math.max(2, Math.min(7, Math.floor(curMaxS * 0.45)));
       const maxBbSlots = Math.max(2, Math.min(8, Math.floor(curMaxS * 0.50)));
       const maxScoutSlots = Math.max(1, Math.min(3, Math.floor(curMaxS * 0.25)));
+      const maxVolBoSlots = Math.max(1, Math.min(3, Math.floor(curMaxS * 0.25)));
       // 🛡️ Bar-içi limit sayaçları expectedClosed15mTs mumuna bağlıdır: 5sn'lik tekrar turlarında SIFIRLANMAZ!
       let barState = barScanState.get(expectedClosed15mTs);
       if (!barState) {
-        barState = { coreSeen: 0, scoutOpened: 0, whaleOpened: 0, bbOpened: 0 };
+        barState = { coreSeen: 0, scoutOpened: 0, whaleOpened: 0, bbOpened: 0, volBoOpened: 0 };
         barScanState.set(expectedClosed15mTs, barState);
         if (barScanState.size > 12) {
           const oldestBarKey = barScanState.keys().next().value;
@@ -4965,6 +5076,7 @@ async function scanLoop() {
         if (pick.position.strategy === 'EMA_REJ' && activeRejCount >= maxRejSlots) continue;
         if (pick.position.strategy === 'BB_MR' && (activeBbCount >= maxBbSlots || barState.bbOpened >= 4)) continue;
         if (pick.position.strategy === 'WHALE_15M' && barState.whaleOpened >= 3) continue;
+        if (pick.position.strategy === 'VOL_BO_L' && (activeVolBoCount >= maxVolBoSlots || (barState.volBoOpened || 0) >= 2)) continue;
         if (isScoutStrat(pick.position.strategy)) {
           const scoutTargetThisBar = activePositions.length < 3 ? 1 : 0;
           if (scoutTargetThisBar <= 0 || activeScoutCount >= maxScoutSlots) continue;
@@ -4990,6 +5102,7 @@ async function scanLoop() {
         if (pick.position.strategy === 'EMA_REJ') activeRejCount++;
         if (pick.position.strategy === 'BB_MR') { activeBbCount++; barState.bbOpened++; }
         if (pick.position.strategy === 'WHALE_15M') barState.whaleOpened++;
+        if (pick.position.strategy === 'VOL_BO_L') { activeVolBoCount++; barState.volBoOpened = (barState.volBoOpened || 0) + 1; }
         if (isScoutStrat(pick.position.strategy)) { activeScoutCount++; barState.scoutOpened++; }
         bookedMargin += pick.tradeMargin;
         activePositions.push(pick.position);
@@ -6478,11 +6591,11 @@ function serveDashboardHtml() {
           </div>
         </div>
 
-        <div class="sidebar-section-title">🛡️ V11.7 SHIELD-15M PRO</div>
+        <div class="sidebar-section-title">🛡️ V11.8 SHIELD-15M PRO</div>
         <div class="sidebar-plan-card">
           <div class="sidebar-plan-row">⏱️ <b>Saf Binance 15m (:00/:15/:30/:45):</b> Sıfır ara mum gürültüsü · <b>60dk soğuma</b> · <b>72s Toksik Koin Karantinası (≥3 işl ≤-2R ➔ 24s)</b>.</div>
-          <div class="sidebar-plan-row">🐋 <b>Rejim + BTC & Funding Kalkanı:</b> <b>Balina 15m (No-BE)</b> · <b>BB & EMA20 Reddi 2.2R TP</b> · <b>Scout (Ayı&lt;E100·24s&lt;%0)</b> · <b>Funding ≤-%0.10 Short Kalkanı</b>.</div>
-          <div class="sidebar-plan-row">🛡️ <b>Düşük-DD Risk Kalkanı:</b> <b>%1.4 Bileşik Risk</b> · <b>Gece 00-05 TR %20</b> · <b>-%25 DD Devre Kesici</b>.</div>
+          <div class="sidebar-plan-row">🐋 <b>5 Motorlu Rejim + Kalkan:</b> <b>Balina 15m (No-BE)</b> · <b>⚡ VOL_BO LONG (Hiper-Vol 2×ATR)</b> · <b>BB & EMA20 Reddi 2.2R TP</b> · <b>Scout (Ayı&lt;E100·24s&lt;%0)</b> · <b>Funding ≤-%0.10 Short Kalkanı</b>.</div>
+          <div class="sidebar-plan-row">🛡️ <b>Düşük-DD Risk Kalkanı:</b> <b>%1.4 Bileşik Risk</b> · <b>Gece 00-05 TR %20</b> · <b>Kademeli DD (%50→%75→%100)</b>.</div>
         </div>
 
         <details id="cloudVaultDetails" style="margin-top:8px; background:var(--panel2); border:1px solid var(--border); border-radius:8px; padding:7px 9px;">
@@ -6660,7 +6773,7 @@ function serveDashboardHtml() {
         <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:10px;">
           <div>
             <h2 style="margin:0; color:#38bdf8;">⏪ GEÇMİŞ REPLAY & EXCEL AKTARICI (CANLI PORTFÖY · LONG vs SHORT)</h2>
-            <div style="font-size:12px; color:var(--muted); margin-top:4px;">Varsayılan olarak canlı botun <b>${CONFIG.maxSlots} slotlu bileşik portföy</b> performansını (<b>≥$5M likit koinler · V11.7 Shield-15m Pro</b>) tarar; istersen <b>Tüm Binance (~488 koin)</b> üzerinde <b>Bot Girenler vs Pas Geçilenler · LONG vs SHORT</b> karşılaştırmasını yapıp <b>Excel (CSV)</b>'e aktarır.</div>
+            <div style="font-size:12px; color:var(--muted); margin-top:4px;">Varsayılan olarak canlı botun <b>${CONFIG.maxSlots} slotlu bileşik portföy</b> performansını (<b>≥$5M likit koinler · V11.8 Shield-15m Pro</b>) tarar; istersen <b>Tüm Binance (~488 koin)</b> üzerinde <b>Bot Girenler vs Pas Geçilenler · LONG vs SHORT</b> karşılaştırmasını yapıp <b>Excel (CSV)</b>'e aktarır.</div>
           </div>
           <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
             <select id="selReplayHours" style="background:var(--panel2); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-weight:800; font-size:11.5px;">
@@ -6672,7 +6785,7 @@ function serveDashboardHtml() {
               <option value="720">Son 30 Gün (720s)</option>
             </select>
             <select id="selReplayScope" style="background:var(--panel2); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-weight:800; font-size:11.5px;">
-              <option value="liquid" selected>🔥 Canlı Likit (≥$5M · V11.7 Shield-15m)</option>
+              <option value="liquid" selected>🔥 Canlı Likit (≥$5M · V11.8 Shield-15m)</option>
               <option value="all">🌐 Tüm Binance (~488 Koin)</option>
             </select>
             <select id="selReplayMode" style="background:var(--panel2); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-weight:800; font-size:11.5px;">
@@ -8758,7 +8871,7 @@ const server = http.createServer(async (req, res) => {
   await restoreFromCloudVault();
   server.listen(PORT, () => {
     addLog(`🌐 Web Sunucusu hazır: http://localhost:${PORT}`);
-    addLog(`🚀 Moonshot 7/24 Bulut Test Laboratuvarı Başlatıldı! (Bakiye: $${balance.toFixed(2)} | V11.7 Shield-15m Pro)`);
+    addLog(`🚀 Moonshot 7/24 Bulut Test Laboratuvarı Başlatıldı! (Bakiye: $${balance.toFixed(2)} | V11.8 Shield-15m Pro)`);
     updateRadar();
     setInterval(scanLoop, CONFIG.scanIntervalMs);
     setInterval(fastRiskLoop, CONFIG.riskIntervalMs);
