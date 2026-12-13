@@ -60,7 +60,7 @@ function createBtcNeutralBasket(deps) {
     maxCandidates: 110     // En likit 110 saf kripto altcoin
   };
 
-  let state = makeFreshState(getV118Balance ? getV118Balance() : 100);
+  let state = makeFreshState(CFG.initialBalance);
   let isRebalancing = false;
   let isUpdatingMtm = false;
   let lastAutoCheckMs = 0;
@@ -129,6 +129,8 @@ function createBtcNeutralBasket(deps) {
         }
       }
     } catch (e) {}
+    const curV = getV118Balance ? Number(getV118Balance()) : 100;
+    if (isFinite(curV) && curV > 0) state.v118StartBalance = Number(curV.toFixed(2));
     return false;
   }
 
@@ -365,6 +367,10 @@ function createBtcNeutralBasket(deps) {
         }
       }
 
+      if (state.rebalanceCount === 0 && getV118Balance) {
+        const curV = Number(getV118Balance());
+        if (isFinite(curV) && curV > 0) state.v118StartBalance = Number(curV.toFixed(2));
+      }
       logNb(`🔍 ${trigger} Rebalance taraması başladı (${scanList.length} likit altcoin · 7g 1S momentum)...`, 'INFO');
 
       const scored = [];
