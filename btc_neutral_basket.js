@@ -44,16 +44,16 @@ function createBtcNeutralBasket(deps) {
   const STATE_FILE = path.join(dataDir, 'neutral_basket_state.json');
 
   const CFG = {
-    name: 'M7_K10_BUF_SL15',
+    name: 'M7_K10_4X_SL14',
     initialBalance: 100.0,
     kTop: 10,              // 10 LONG + 10 SHORT = 20 koin
     bufferMult: 1.6,       // 16. sıraya kadar elde tut (düşük devir / komisyon)
-    grossLev: 2.0,         // 1.0x LONG + 1.0x SHORT = 2.0x brüt (dolar-nötr)
-    posLeverage: 5,        // Pozisyon başı güvenli 5x kaldıraç
+    grossLev: 4.0,         // 2.0x LONG + 2.0x SHORT = 4.0x brüt (dolar-nötr agresif vites · 62g $293, MaxDD %18)
+    posLeverage: 6,        // Pozisyon başı 6x güvenli kaldıraç (likidasyon ~%16.7 > %14 acil stop, teminat ~%67)
     lookbackHours: 168,    // 7 gün (168 x 1s mum)
     rebalanceHours: 24,    // Günde 1 rebalance
     oneWayCost: 0.0007,    // %0.05 taker + %0.02 slippage (gerçekçi tek yön)
-    singleCoinSlPct: 15.0, // Tek koin -%15 acil sıkışma stopu
+    singleCoinSlPct: 14.0, // Tek koin -%14 acil sıkışma stopu (6x likidasyon öncesi tam koruma)
     fundingGuardAbs: 0.0008, // ±%0.08 aşırı funding kalkanı
     minVol24M: 10.0,       // Min $10M 24s hacim
     minPrice: 0.02,        // Min $0.02 fiyat

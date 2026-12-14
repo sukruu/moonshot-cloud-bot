@@ -49,8 +49,8 @@ try {
 let CONFIG = {
   initialBalance: 100.0,     // Bakiye 100 Dolar
   marginPerTrade: 6.0,       // Referans teminat (16 slota göre otomatik bileşik ölçeklenir)
-  riskPct: 1.4,              // V11.6 Dengeli/Düşük-DD bileşik işlem riski (%1.4 · 2.2R TP + 60dk zarar soğuma + BTC 15m/24s kalkanı + NO-BE Runner)
-  riskPerTradeUsd: 1.40,     // Referans dolar riski
+  riskPct: 2.0,              // V11.8 Agresif-Dengeli bileşik işlem riski (%2.0 · 62g $100→$1,252 · VOL_BO_L + 2.2R TP + No-BE Runner)
+  riskPerTradeUsd: 2.00,     // Referans dolar riski
   leverage: 15,              // 15x kaldıraç
   maxSlots: 16,              // Max 16 pozisyon (aynı yön max 12 · EMA_REJ max 7 · 15dk soğuma!)
   slPct: 1.50,               // Baz stop (15dk ATR x 1.50 ile %0.85 - %2.80 arası otomatik esner)
@@ -3824,7 +3824,7 @@ async function runHistoricalReplay(hours = 72, maxCoins = 120, opts = {}) {
   const cClamped = scope === 'all'
     ? 600
     : Math.max(15, Math.min(200, Math.round(Number(maxCoins) || (hClamped > 240 ? 110 : 170))));
-  const replayRiskPct = Math.max(1.0, Math.min(10.0, Number(CONFIG.riskPct) || 1.4));
+  const replayRiskPct = Math.max(1.0, Math.min(10.0, Number(CONFIG.riskPct) || 2.0));
   const replayLev = Math.max(5, Math.min(40, Number(CONFIG.leverage) || 15));
   const replaySlots = Math.max(1, Math.min(20, Number(userRisk.maxSlots) || Number(CONFIG.maxSlots) || 16));
   const fixedRiskUsd = 10.0;
@@ -4859,7 +4859,7 @@ async function scanLoop() {
 
         // 🚀 V11.8 EQUAL-RISK PRO: Çift kesintisiz gece/DD koruması (Math.min) + kademeli devre kesici + VOL_BO_L dinamik güvenli kaldıraç!
         const tradeSlPct = Number((sig.slPctOverride || Math.max(1.00, Math.min(2.80, sig.atr15 * 1.50))).toFixed(2));
-        const cfgRiskPct = Math.max(1.0, Math.min(10.0, Number(CONFIG.riskPct) || 1.4));
+        const cfgRiskPct = Math.max(1.0, Math.min(10.0, Number(CONFIG.riskPct) || 2.0));
         const sessionRiskMult = getSessionRiskMult(now);
         if (sessionRiskMult <= 0) continue;
         const cbRiskMult = getCircuitRiskMult();
@@ -6618,7 +6618,7 @@ function serveDashboardHtml() {
         <div class="sidebar-plan-card">
           <div class="sidebar-plan-row">⏱️ <b>Saf Binance 15m (:00/:15/:30/:45):</b> Sıfır ara mum gürültüsü · <b>60dk soğuma</b> · <b>72s Toksik Koin Karantinası (≥3 işl ≤-2R ➔ 24s)</b>.</div>
           <div class="sidebar-plan-row">🐋 <b>5 Motorlu Rejim + Kalkan:</b> <b>Balina 15m (No-BE)</b> · <b>⚡ VOL_BO LONG (Hiper-Vol 2×ATR)</b> · <b>BB & EMA20 Reddi 2.2R TP</b> · <b>Scout (Ayı&lt;E100·24s&lt;%0)</b> · <b>Funding ≤-%0.10 Short Kalkanı</b>.</div>
-          <div class="sidebar-plan-row">🛡️ <b>Düşük-DD Risk Kalkanı:</b> <b>%1.4 Bileşik Risk</b> · <b>Gece 00-05 TR %20</b> · <b>Kademeli DD (%50→%75→%100)</b>.</div>
+          <div class="sidebar-plan-row">🛡️ <b>Agresif-Dengeli Risk Kalkanı:</b> <b>%2.0 Bileşik Risk</b> · <b>Gece 00-05 TR %20</b> · <b>Kademeli DD (%50→%75→%100)</b>.</div>
         </div>
 
         <details id="cloudVaultDetails" style="margin-top:8px; background:var(--panel2); border:1px solid var(--border); border-radius:8px; padding:7px 9px;">
@@ -6794,9 +6794,9 @@ function serveDashboardHtml() {
       <div class="panel" style="width:100%; max-width:100%; margin-bottom:12px;">
         <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:10px;">
           <div>
-            <h2 style="margin:0; color:#a78bfa;">⚖️ BTC-NÖTR CROSS-SECTIONAL MOMENTUM SEPETİ (M7_K10 · BAĞIMSIZ $100 LAB)</h2>
+            <h2 style="margin:0; color:#a78bfa;">⚖️ BTC-NÖTR CROSS-SECTIONAL MOMENTUM SEPETİ (M7_K10 · 4X AGRESİF LAB)</h2>
             <div style="font-size:12px; color:var(--muted); margin-top:4px;">
-              <b>V11.8</b>'den %100 bağımsız <b>$100 sanal kasa</b> · <b>7g Volatilite-Ayarlı Momentum</b> (En Güçlü <b>10 LONG</b> + En Zayıf <b>10 SHORT</b> · Ters-Volatilite · <b>2x Brüt = 1x L + 1x S</b> · Net BTC ≈ $0) · <b>1.6x Tampon</b> · Tek Koin <b>-%15 Acil Stop</b> · Gerçek 8s Funding.
+              <b>V11.8</b>'den %100 bağımsız <b>$100 sanal kasa</b> · <b>7g Volatilite-Ayarlı Momentum</b> (En Güçlü <b>10 LONG</b> + En Zayıf <b>10 SHORT</b> · Kelepçeli Ters-Volatilite · <b>4x Brüt = 2x L + 2x S</b> · Net BTC ≈ $0) · <b>1.6x Tampon</b> · Tek Koin <b>-%14 Acil Stop (6x güvenli)</b> · Gerçek 8s Funding.
             </div>
             <div id="nbMetaLine" style="font-size:11px; color:var(--muted); margin-top:4px;">Durum yükleniyor...</div>
           </div>
@@ -7024,7 +7024,7 @@ function serveDashboardHtml() {
       setTxt('nbLongShortPnl', 'L: ' + fmtUsdSign(s.longTotalUsd) + ' · S: ' + fmtUsdSign(s.shortTotalUsd));
       setTxt('nbRebStats', s.rebalanceCount + ' Reb (' + s.rebalanceWins + 'K/' + s.rebalanceLosses + 'Z) · ' + s.emergencyStops + ' Acil Stop');
       setTxt('nbFundFee', (s.totalFundingUsd >= 0 ? '+$' : '-$') + Math.abs(s.totalFundingUsd).toFixed(3) + ' / -$' + Number(s.totalFeeUsd).toFixed(2));
-      setTxt('nbMarginUsed', 'Teminat: $' + Number(s.marginUsedUsd).toFixed(1) + ' (5x güvenli)');
+      setTxt('nbMarginUsed', 'Teminat: $' + Number(s.marginUsedUsd).toFixed(1) + ' (6x güvenli · 4x brüt)');
       setTxt('nbComb5050', '$' + Number(c.comb5050Eq || 100).toFixed(2) + ' (' + ((c.comb5050Pct || 0) >= 0 ? '+' : '') + '%' + Number(c.comb5050Pct || 0).toFixed(2) + ')', (c.comb5050Pct || 0) >= 0 ? 'var(--green)' : 'var(--red)');
       setTxt('nbCombBreakdown', 'V11.8: ' + ((c.v118Pct || 0) >= 0 ? '+' : '') + '%' + Number(c.v118Pct || 0).toFixed(2) + ' · Sepet: ' + ((c.basketPct || 0) >= 0 ? '+' : '') + '%' + Number(c.basketPct || 0).toFixed(2));
       setTxt('nbLongCnt', String(s.longCount || 0));
