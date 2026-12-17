@@ -51,7 +51,7 @@ let CONFIG = {
   marginPerTrade: 6.0,       // Referans teminat (16 slota göre otomatik bileşik ölçeklenir)
   riskPct: 4.0,              // V11.9 Turbo-50x agresif bileşik işlem riski (%4.0 · CORE3 · 62g taker $100→$866 / maker $2,758)
   riskPerTradeUsd: 4.00,     // Referans dolar riski
-  leverage: 50,              // 50x tavan kaldıraç (SL'ye göre dinamik likidasyon-güvenli tavan: SL≤%1.56 ➔ tam 50x!)
+  leverage: 50,              // 50x tavan kaldıraç (SL'ye göre dinamik likidasyon-güvenli tavan: SL≤%1.40 ➔ tam 50x, ≥%0.20 fitil payı!)
   maxSlots: 16,              // Max 16 pozisyon (aynı yön max 12 · EMA_REJ max 7 · 15dk soğuma!)
   slPct: 1.50,               // Baz stop (15dk ATR x 1.50 ile %0.85 - %2.80 arası otomatik esner)
   bePct: 0,                  // V11.5: LONG & SHORT Balina Runner erken 1.0R BE tuzağına düşmez (1.30R/1.25R İz Süren'e kadar nefes alır!)
@@ -4141,7 +4141,7 @@ async function runHistoricalReplay(hours = 72, maxCoins = 120, opts = {}) {
           const reqNominal = rawRiskUsd / ((slPctEst + 0.09) / 100);
           const effLevReplay = ev.engine === 'VOL_BO_L'
             ? Math.max(3, Math.min(replayLev, 12, Math.floor(45 / slPctEst)))
-            : Math.max(5, Math.min(replayLev, Math.floor(78 / slPctEst)));
+            : Math.max(5, Math.min(replayLev, Math.floor(70 / slPctEst)));
           const reqMargin = reqNominal / effLevReplay;
           const bookedMargin = openSlots.reduce((acc, pSlot) => acc + (pSlot.margin || 0), 0);
           const freeMargin = Math.max(0, (bal * 0.92) - bookedMargin);
@@ -4870,7 +4870,7 @@ async function scanLoop() {
         const levBase = Math.max(5, Math.min(50, Number(CONFIG.leverage) || 50));
         const levNow = sig.engine === 'VOL_BO_L'
           ? Math.max(3, Math.min(levBase, 12, Math.floor(45 / tradeSlPct)))
-          : Math.max(5, Math.min(levBase, Math.floor(78 / tradeSlPct)));
+          : Math.max(5, Math.min(levBase, Math.floor(70 / tradeSlPct)));
         const maxAllowedMargin = Math.max(6.0, balance * 0.22);
         const tradeMargin = Number(Math.max(1.50, Math.min(maxAllowedMargin, targetNominal / levNow)).toFixed(2));
         const effectiveRiskUsd = Number((tradeMargin * levNow * (effectiveStopCostPct / 100)).toFixed(2));
@@ -6617,7 +6617,7 @@ function serveDashboardHtml() {
         <div class="sidebar-plan-card">
           <div class="sidebar-plan-row">⏱️ <b>Saf Binance 15m (:00/:15/:30/:45):</b> Sıfır ara mum gürültüsü · <b>60dk soğuma</b> · <b>72s Toksik Koin Karantinası (≥3 işl ≤-2R ➔ 24s)</b>.</div>
           <div class="sidebar-plan-row">🐋 <b>3 Çekirdek Motor (CORE3):</b> <b>BB 2.2R (Boğa)</b> · <b>Balina SHORT (Ayı, No-BE)</b> · <b>⚡ VOL_BO LONG (Hiper-Vol 2×ATR)</b> · <i>Scout / WHALE_L / EMA_REJ kapalı</i>.</div>
-          <div class="sidebar-plan-row">🔥 <b>Turbo-50x Risk:</b> <b>%4.0 Bileşik Risk</b> · <b>50x Dinamik Tavan</b> (SL≤%1.56 ➔ tam 50x, likidasyon SL dışı) · <b>Gece %100</b> · <b>DD Kalkanı -%45</b>.</div>
+          <div class="sidebar-plan-row">🔥 <b>Turbo-50x Risk:</b> <b>%4.0 Bileşik Risk</b> · <b>50x Dinamik Tavan</b> (SL≤%1.40 ➔ tam 50x, ≥%0.20 likidasyon payı) · <b>Gece %100</b> · <b>DD Kalkanı -%45</b>.</div>
         </div>
 
         <details id="cloudVaultDetails" style="margin-top:8px; background:var(--panel2); border:1px solid var(--border); border-radius:8px; padding:7px 9px;">
