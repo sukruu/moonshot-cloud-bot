@@ -6793,9 +6793,9 @@ function serveDashboardHtml() {
       <div class="panel" style="width:100%; max-width:100%; margin-bottom:12px;">
         <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:10px;">
           <div>
-            <h2 style="margin:0; color:#a78bfa;">⚖️ BTC-NÖTR CROSS-SECTIONAL MOMENTUM SEPETİ (M7_K10 · 4X AGRESİF LAB)</h2>
+            <h2 style="margin:0; color:#a78bfa;">⚖️ BTC-NÖTR CROSS-SECTIONAL MOMENTUM SEPETİ (M14_SMOOTH K15 · 3X)</h2>
             <div style="font-size:12px; color:var(--muted); margin-top:4px;">
-              <b>V11.8</b>'den %100 bağımsız <b>$100 sanal kasa</b> · <b>7g Volatilite-Ayarlı Momentum</b> (En Güçlü <b>10 LONG</b> + En Zayıf <b>10 SHORT</b> · Kelepçeli Ters-Volatilite · <b>4x Brüt = 2x L + 2x S</b> · Net BTC ≈ $0) · <b>1.6x Tampon</b> · Tek Koin <b>-%14 Acil Stop (6x güvenli)</b> · Gerçek 8s Funding.
+              <b>V11.9</b>'dan %100 bağımsız <b>$100 sanal kasa</b> · <b>14g Pürüzsüz Sharpe Momentum (4s)</b> (En Güçlü <b>15 LONG</b> + En Zayıf <b>15 SHORT</b> · Kelepçeli Ters-Volatilite · <b>3x Brüt = 1.5x L + 1.5x S</b> · Net BTC ≈ $0) · <b>1.6x Tampon</b> · Tek Koin <b>-%18 Acil Stop (4x güvenli)</b> · Gerçek 8s Funding.
             </div>
             <div id="nbMetaLine" style="font-size:11px; color:var(--muted); margin-top:4px;">Durum yükleniyor...</div>
           </div>
@@ -6831,7 +6831,7 @@ function serveDashboardHtml() {
           <div class="perf-mini-card" style="padding:10px;">
             <span class="perf-mini-label">8S FUNDİNG & KOMİSYON</span>
             <span class="perf-mini-val" id="nbFundFee" style="font-size:14px;">+$0.00 / -$0.00</span>
-            <span id="nbMarginUsed" style="font-size:11px; color:var(--muted);">Teminat: $0 (5x)</span>
+            <span id="nbMarginUsed" style="font-size:11px; color:var(--muted);">Teminat: $0 (4x)</span>
           </div>
           <div class="perf-mini-card" style="padding:10px; border:1px solid rgba(167,139,250,0.45); background:rgba(167,139,250,0.08);">
             <span class="perf-mini-label" style="color:#c4b5fd;">🤝 50/50 BİRLEŞİK PORTFÖY</span>
@@ -6847,7 +6847,7 @@ function serveDashboardHtml() {
           <div style="overflow-x:auto;">
             <table>
               <thead>
-                <tr><th>#</th><th>Koin</th><th>7g %</th><th>Skor</th><th>Ağ.%</th><th>Nom($)</th><th>Giriş / Anlık</th><th>PnL ($ / %)</th><th>Fund</th></tr>
+                <tr><th>#</th><th>Koin</th><th>14g %</th><th>Skor</th><th>Ağ.%</th><th>Nom($)</th><th>Giriş / Anlık</th><th>PnL ($ / %)</th><th>Fund</th></tr>
               </thead>
               <tbody id="tbodyNbLongs"><tr><td colspan="9" style="text-align:center;color:var(--muted);padding:14px;">İlk rebalance bekleniyor...</td></tr></tbody>
             </table>
@@ -6858,7 +6858,7 @@ function serveDashboardHtml() {
           <div style="overflow-x:auto;">
             <table>
               <thead>
-                <tr><th>#</th><th>Koin</th><th>7g %</th><th>Skor</th><th>Ağ.%</th><th>Nom($)</th><th>Giriş / Anlık</th><th>PnL ($ / %)</th><th>Fund</th></tr>
+                <tr><th>#</th><th>Koin</th><th>14g %</th><th>Skor</th><th>Ağ.%</th><th>Nom($)</th><th>Giriş / Anlık</th><th>PnL ($ / %)</th><th>Fund</th></tr>
               </thead>
               <tbody id="tbodyNbShorts"><tr><td colspan="9" style="text-align:center;color:var(--muted);padding:14px;">İlk rebalance bekleniyor...</td></tr></tbody>
             </table>
@@ -7023,7 +7023,7 @@ function serveDashboardHtml() {
       setTxt('nbLongShortPnl', 'L: ' + fmtUsdSign(s.longTotalUsd) + ' · S: ' + fmtUsdSign(s.shortTotalUsd));
       setTxt('nbRebStats', s.rebalanceCount + ' Reb (' + s.rebalanceWins + 'K/' + s.rebalanceLosses + 'Z) · ' + s.emergencyStops + ' Acil Stop');
       setTxt('nbFundFee', (s.totalFundingUsd >= 0 ? '+$' : '-$') + Math.abs(s.totalFundingUsd).toFixed(3) + ' / -$' + Number(s.totalFeeUsd).toFixed(2));
-      setTxt('nbMarginUsed', 'Teminat: $' + Number(s.marginUsedUsd).toFixed(1) + ' (6x güvenli · 4x brüt)');
+      setTxt('nbMarginUsed', 'Teminat: $' + Number(s.marginUsedUsd).toFixed(1) + ' (' + ((nb.config && nb.config.posLeverage) || 4) + 'x güvenli · ' + ((nb.config && nb.config.grossLev) || 3) + 'x brüt)');
       setTxt('nbComb5050', '$' + Number(c.comb5050Eq || 100).toFixed(2) + ' (' + ((c.comb5050Pct || 0) >= 0 ? '+' : '') + '%' + Number(c.comb5050Pct || 0).toFixed(2) + ')', (c.comb5050Pct || 0) >= 0 ? 'var(--green)' : 'var(--red)');
       setTxt('nbCombBreakdown', 'V11.8: ' + ((c.v118Pct || 0) >= 0 ? '+' : '') + '%' + Number(c.v118Pct || 0).toFixed(2) + ' · Sepet: ' + ((c.basketPct || 0) >= 0 ? '+' : '') + '%' + Number(c.basketPct || 0).toFixed(2));
       setTxt('nbLongCnt', String(s.longCount || 0));
@@ -7044,7 +7044,7 @@ function serveDashboardHtml() {
           return '<tr>' +
             '<td>' + (idx + 1) + '</td>' +
             '<td><b>' + symShort + '</b>' + keptBadge + '</td>' +
-            '<td style="color:' + ((p.ret7d || 0) >= 0 ? 'var(--green)' : 'var(--red)') + ';">' + ((p.ret7d || 0) >= 0 ? '+' : '') + Number(p.ret7d || 0).toFixed(1) + '%</td>' +
+            '<td style="color:' + (((p.ret14d != null ? p.ret14d : p.ret7d) || 0) >= 0 ? 'var(--green)' : 'var(--red)') + ';">' + (((p.ret14d != null ? p.ret14d : p.ret7d) || 0) >= 0 ? '+' : '') + Number((p.ret14d != null ? p.ret14d : p.ret7d) || 0).toFixed(1) + '%</td>' +
             '<td>' + Number(p.score || 0).toFixed(1) + '</td>' +
             '<td>%' + Number(p.weightPct || 0).toFixed(0) + '</td>' +
             '<td>$' + Number(p.notional || 0).toFixed(1) + '</td>' +

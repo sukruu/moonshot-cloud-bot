@@ -1,13 +1,13 @@
 /**
  * ============================================================================
- * ⚖️ BTC-NÖTR CROSS-SECTIONAL MOMENTUM SEPET LABORATUVARI (M7_K10_BUF_SL15)
+ * ⚖️ BTC-NÖTR CROSS-SECTIONAL MOMENTUM SEPET LABORATUVARI (M14_SMOOTH_K15_3X_SL18)
  * ============================================================================
- * - V11.8 yönlü bottan %100 bağımsız $100 sanal kasa.
- * - 7 günlük volatilite-ayarlı cross-sectional momentum (Top 10 LONG + Bottom 10 SHORT).
- * - Ters-volatilite ağırlıklı, dolar-nötr (1.0x LONG + 1.0x SHORT = 2.0x Brüt, Net BTC ≈ 0).
- * - 1.6x sıralama tamponu (hysteresis) ile düşük devir & düşük komisyon.
- * - Tek koin -%15 acil stop + Funding kalkanı (±%0.08) + gerçek 8s Binance funding muhasebesi.
- * - 62g Doğrulama: $100 -> $172.9 | MaxDD %10.8 | Sharpe 6.17 | 4g Boğa +%16.2 | V11.8 Korelasyon 0.13
+ * - V11.9 yönlü bottan %100 bağımsız $100 sanal kasa.
+ * - 14 günlük (336s) pürüzsüz Sharpe momentumu (4s log-getiri mean/std · Top 15 LONG + Bottom 15 SHORT).
+ * - Kelepçeli ters-volatilite ağırlıklı, dolar-nötr (1.5x LONG + 1.5x SHORT = 3.0x Brüt, Net BTC ≈ 0).
+ * - 1.6x sıralama tamponu (hysteresis, 24. sıraya kadar elde tut) ile düşük devir & düşük komisyon.
+ * - Tek koin -%18 acil stop + 4x güvenli pozisyon kaldıracı (likidasyon ~%24.5 > %18) + Funding kalkanı (±%0.08).
+ * - Doğrulama: 2.6y 50 klasik koin $100→$389 (D41%, +%70/yıl, Sh 1.01) · 150g anti-survivorship 6/6 UTC+ $137 (D24%, Sh 1.64)
  * ============================================================================
  */
 
@@ -44,16 +44,17 @@ function createBtcNeutralBasket(deps) {
   const STATE_FILE = path.join(dataDir, 'neutral_basket_state.json');
 
   const CFG = {
-    name: 'M7_K10_4X_SL14',
+    name: 'M14_SMOOTH_K15_3X_SL18',
     initialBalance: 100.0,
-    kTop: 10,              // 10 LONG + 10 SHORT = 20 koin
-    bufferMult: 1.6,       // 16. sıraya kadar elde tut (düşük devir / komisyon)
-    grossLev: 4.0,         // 2.0x LONG + 2.0x SHORT = 4.0x brüt (dolar-nötr agresif vites · 62g $293, MaxDD %18)
-    posLeverage: 6,        // Pozisyon başı 6x güvenli kaldıraç (likidasyon ~%16.7 > %14 acil stop, teminat ~%67)
-    lookbackHours: 168,    // 7 gün (168 x 1s mum)
+    kTop: 15,              // 15 LONG + 15 SHORT = 30 koin (geniş çeşitlendirme)
+    bufferMult: 1.6,       // 24. sıraya kadar elde tut (düşük devir / komisyon)
+    grossLev: 3.0,         // 1.5x LONG + 1.5x SHORT = 3.0x brüt (2.6y $389, DD %41 · 150g 6/6+, DD %24)
+    posLeverage: 4,        // Pozisyon başı 4x güvenli kaldıraç (likidasyon ~%24.5 > %18 acil stop, teminat ~%75)
+    lookbackHours: 336,    // 14 gün (336 x 1s mum)
+    scoreStepHours: 4,     // 4s log-getiri pencereleri (84 dilim, tek mum pump'larını eler)
     rebalanceHours: 24,    // Günde 1 rebalance
     oneWayCost: 0.0007,    // %0.05 taker + %0.02 slippage (gerçekçi tek yön)
-    singleCoinSlPct: 14.0, // Tek koin -%14 acil sıkışma stopu (6x likidasyon öncesi tam koruma)
+    singleCoinSlPct: 18.0, // Tek koin -%18 acil sıkışma stopu (4x likidasyon öncesi geniş koruma)
     fundingGuardAbs: 0.0008, // ±%0.08 aşırı funding kalkanı
     minVol24M: 10.0,       // Min $10M 24s hacim
     minPrice: 0.02,        // Min $0.02 fiyat
@@ -294,16 +295,38 @@ function createBtcNeutralBasket(deps) {
     }
   }
 
-  // Compute volatility-adjusted 7-day momentum score on 1H klines (180 bars)
+  // Compute 14-day smooth Sharpe momentum (4h log-return mean / std * sqrt(n)) on 1H klines (360 bars)
   function scoreCoin1h(k1h) {
-    if (!Array.isArray(k1h) || k1h.length < 170) return null;
+    const minBars = CFG.lookbackHours + 2;
+    if (!Array.isArray(k1h) || k1h.length < minBars) return null;
     const lastIdx = k1h.length - 2; // last fully closed 1H bar
     const prevIdx = lastIdx - CFG.lookbackHours;
     if (prevIdx < 0) return null;
     const cNow = parseFloat(k1h[lastIdx][4]) || 0;
     const cOld = parseFloat(k1h[prevIdx][4]) || 0;
     if (cNow < CFG.minPrice || cOld <= 0) return null;
-    const ret7d = ((cNow - cOld) / cOld) * 100;
+    const ret14d = ((cNow - cOld) / cOld) * 100;
+    const prev7Idx = lastIdx - 168;
+    const c7 = prev7Idx >= 0 ? (parseFloat(k1h[prev7Idx][4]) || 0) : 0;
+    const ret7d = c7 > 0 ? ((cNow - c7) / c7) * 100 : ret14d;
+    const step = CFG.scoreStepHours || 4;
+    let sumR = 0, sumR2 = 0, nR = 0;
+    for (let m = prevIdx + step; m <= lastIdx; m += step) {
+      const p1 = parseFloat(k1h[m][4]) || 0;
+      const p0 = parseFloat(k1h[m - step][4]) || 0;
+      if (p1 > 0 && p0 > 0) {
+        const r = Math.log(p1 / p0);
+        sumR += r;
+        sumR2 += r * r;
+        nR++;
+      }
+    }
+    const minChunks = Math.floor((CFG.lookbackHours / step) * 0.7);
+    if (nR < minChunks) return null;
+    const mu = sumR / nR;
+    const variance = Math.max(1e-8, (sumR2 / nR) - (mu * mu));
+    const score = (mu / Math.sqrt(variance)) * Math.sqrt(nR);
+
     let trSum = 0, cnt = 0;
     for (let m = lastIdx - 16; m <= lastIdx; m++) {
       const h = parseFloat(k1h[m][2]) || 0;
@@ -316,9 +339,8 @@ function createBtcNeutralBasket(deps) {
     }
     const atr1h = cnt > 0 ? trSum / cnt : 1.0;
     if (atr1h < 0.25 || atr1h > 12.0) return null;
-    const score = ret7d / Math.max(0.35, atr1h);
     const liveClose = parseFloat(k1h[k1h.length - 1][4]) || cNow;
-    return { score, ret7d, atr1h, price: liveClose };
+    return { score, ret14d, ret7d, atr1h, price: liveClose };
   }
 
   async function rebalanceNow(trigger = 'AUTO') {
@@ -371,7 +393,7 @@ function createBtcNeutralBasket(deps) {
         const curV = Number(getV118Balance());
         if (isFinite(curV) && curV > 0) state.v118StartBalance = Number(curV.toFixed(2));
       }
-      logNb(`🔍 ${trigger} Rebalance taraması başladı (${scanList.length} likit altcoin · 7g 1S momentum)...`, 'INFO');
+      logNb(`🔍 ${trigger} Rebalance taraması başladı (${scanList.length} likit altcoin · 14g pürüzsüz Sharpe momentum)...`, 'INFO');
 
       const scored = [];
       const chunkSize = 8;
@@ -379,7 +401,7 @@ function createBtcNeutralBasket(deps) {
         const chunk = scanList.slice(i, i + chunkSize);
         const part = await Promise.all(chunk.map(async item => {
           try {
-            const k1h = await fetchBinance(`/fapi/v1/klines?symbol=${item.symbol}&interval=1h&limit=180`);
+            const k1h = await fetchBinance(`/fapi/v1/klines?symbol=${item.symbol}&interval=1h&limit=360`);
             const sc = scoreCoin1h(k1h);
             if (!sc) return null;
             const liveP = tickerPriceMap[item.symbol] || sc.price;
@@ -388,6 +410,7 @@ function createBtcNeutralBasket(deps) {
               volM: item.volM,
               price: liveP,
               score: sc.score,
+              ret14d: sc.ret14d,
               ret7d: sc.ret7d,
               atr1h: sc.atr1h,
               fundingRate: frMap.has(item.symbol) ? frMap.get(item.symbol) : 0
@@ -492,6 +515,7 @@ function createBtcNeutralBasket(deps) {
           margin: Number((not / CFG.posLeverage).toFixed(2)),
           weightPct: Number((w * 100).toFixed(1)),
           score: Number(x.score.toFixed(2)),
+          ret14d: Number(x.ret14d.toFixed(2)),
           ret7d: Number(x.ret7d.toFixed(2)),
           atr1h: Number(x.atr1h.toFixed(2)),
           fundingRate: x.fundingRate,
@@ -517,6 +541,7 @@ function createBtcNeutralBasket(deps) {
           margin: Number((not / CFG.posLeverage).toFixed(2)),
           weightPct: Number((w * 100).toFixed(1)),
           score: Number(x.score.toFixed(2)),
+          ret14d: Number(x.ret14d.toFixed(2)),
           ret7d: Number(x.ret7d.toFixed(2)),
           atr1h: Number(x.atr1h.toFixed(2)),
           fundingRate: x.fundingRate,
