@@ -49,10 +49,10 @@ try {
 let CONFIG = {
   initialBalance: 100.0,     // Bakiye 100 Dolar
   marginPerTrade: 6.0,       // Referans teminat (16 slota göre otomatik bileşik ölçeklenir)
-  riskPct: 4.0,              // V11.9 Turbo-50x agresif bileşik işlem riski (%4.0 · CORE3 · 62g taker $100→$866 / maker $2,758)
-  riskPerTradeUsd: 4.00,     // Referans dolar riski
-  leverage: 50,              // 50x tavan kaldıraç (SL'ye göre dinamik likidasyon-güvenli tavan: SL≤%1.40 ➔ tam 50x, ≥%0.20 fitil payı!)
-  maxSlots: 16,              // Max 16 pozisyon (aynı yön max 12 · EMA_REJ max 7 · 15dk soğuma!)
+  riskPct: 2.0,              // V12.0 Clean Trend bileşik işlem riski (%2.0 · 2 trend motoru · max 5 slot · dürüst taker komisyon)
+  riskPerTradeUsd: 2.00,     // Referans dolar riski
+  leverage: 15,              // 15x güvenli kaldıraç (SL %1–%2.8 için sıfır likidasyon riski)
+  maxSlots: 5,               // Max 5 pozisyon (aynı yön max 4 · mum başı max 2 · toplu korelasyon stopuna son!)
   slPct: 1.50,               // Baz stop (15dk ATR x 1.50 ile %0.85 - %2.80 arası otomatik esner)
   bePct: 0,                  // V11.5: LONG & SHORT Balina Runner erken 1.0R BE tuzağına düşmez (1.30R/1.25R İz Süren'e kadar nefes alır!)
   tp1Pct: 1.80,              // LONG 1.2R (0.70R aralık) / SHORT 0.90R (0.45R aralık) iz süren Runner devreye girer
@@ -80,7 +80,7 @@ let DYNAMIC = {
   updatedAt: 0
 };
 
-let userRisk = { maxSlots: 16, marginPerTrade: 6 };
+let userRisk = { maxSlots: 5, marginPerTrade: 6 };
 let circuitOn = false;
 let circuitRecoveryArmed = false; // 🛡️ Histerezis: -%45 DD sonrası toparlanmada -%45..-%32 arası 0.75x kademeli geçiş
 
@@ -115,7 +115,7 @@ function applyCircuitBreaker() {
   const profitGuard = !severe && dd >= 0.32;
   if (severe) {
     const nextMargin = Math.min(Number(userRisk.marginPerTrade) || 6, 5);
-    const nextSlots = Math.min(userRisk.maxSlots || 16, 10);
+    const nextSlots = Math.min(userRisk.maxSlots || 5, 4);
     const changed = !circuitOn || CONFIG.maxSlots !== nextSlots || CONFIG.marginPerTrade !== nextMargin;
     circuitOn = true;
     circuitRecoveryArmed = true;
@@ -132,14 +132,14 @@ function applyCircuitBreaker() {
   if (!profitGuard) circuitRecoveryArmed = false;
   const dynamicMargin = getDynamicMargin();
   if (profitGuard) {
-    CONFIG.maxSlots = Math.min(userRisk.maxSlots || 16, 12);
+    CONFIG.maxSlots = Math.min(userRisk.maxSlots || 5, 4);
     CONFIG.marginPerTrade = dynamicMargin;
     DYNAMIC.mode = 'MARSCOIN_15M_WHALE';
     if (wasCircuit && circuitRecoveryArmed) {
       addLog(`🛡️ Kademeli devre kesici çıkışı (-%${(dd * 100).toFixed(1)} DD): kasa $${balance.toFixed(2)} ➔ Risk %50 ➔ %75 kademesine alındı (tam %100 risk -%32 DD üstünde açılır).`, 'RISK');
     }
   } else {
-    CONFIG.maxSlots = userRisk.maxSlots || 16;
+    CONFIG.maxSlots = userRisk.maxSlots || 5;
     CONFIG.marginPerTrade = dynamicMargin;
     DYNAMIC.mode = 'MARSCOIN_15M_WHALE';
   }
@@ -156,10 +156,10 @@ function engineSnapshot() {
     userSlots: userRisk.maxSlots,
     userMargin: userRisk.marginPerTrade,
     gates: {
-      entry: 'V11.8 Turbo-50x (CORE3) · Gerçek 15m · BB 2.2R + Balina SHORT(No-BE) + VOL_BO LONG(2×ATR) · 60dk + 72s LPP',
-      book: 'defter fiyatı',
+      entry: 'V12.0 Clean Trend · 2 Motor: Balina SHORT (Ayı, No-BE) + VOL_BO LONG (2×ATR) · BB_MR KAPALI · Max 5 Slot · Dürüst Taker',
+      book: 'defter fiyatı (taker %0.05)',
       judge: 'açık',
-      flow: 'Turbo-50x Rejim + BTC 15m/24s + Funding (≤-%0.10) + 72s LPP + DD Kalkanı (-%45 ➔ %50 · Gece Tam %100)',
+      flow: 'V12.0 Trend + BTC 15m/24s + Funding (≤-%0.10) + Max 5 Slot (2/mum) + DD Kalkanı (-%45 ➔ %50)',
       freqai: 'kapalı',
       funding: 'açık (Short ≤ -%0.10 kalkan)',
       team: 'kapalı'
@@ -976,7 +976,7 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
 function buildCloudBackupPayload() {
   return {
     appName: "Moonshot 7/24 Cloud Bot",
-    version: "V11.8",
+    version: "V12.0",
     savedAt: Date.now(),
     exportDate: new Date().toISOString(),
     balance,
@@ -1073,6 +1073,7 @@ async function restoreFromCloudVault() {
   if (!cfg.enabled) return { ok: false, skipped: true, reason: 'not_configured' };
   if (history.length > 0 || activePositions.length > 0) return { ok: false, skipped: true, reason: 'local_state_present' };
   cloudVaultState.bootRestoring = true;
+  let migratedV12 = false;
   try {
     const resp = await fetchWithTimeout(`https://api.github.com/gists/${encodeURIComponent(cfg.gistId)}`, {
       method: 'GET',
@@ -1093,7 +1094,8 @@ async function restoreFromCloudVault() {
     }
     const body = JSON.parse(rawContent);
     if (!body || !Array.isArray(body.history)) throw new Error('Geçersiz bulut yedek formatı');
-    if (!settingsCustomized && body.userRisk && typeof body.userRisk === 'object') {
+    const isV12Payload = body.version === 'V12.0';
+    if (!settingsCustomized && isV12Payload && body.userRisk && typeof body.userRisk === 'object') {
       const cleanUr = sanitizeSettings({
         slots: body.userRisk.maxSlots,
         margin: body.userRisk.marginPerTrade,
@@ -1104,9 +1106,14 @@ async function restoreFromCloudVault() {
         Object.assign(CONFIG, cleanUr);
         rememberUserRisk();
       }
+    } else if (!isV12Payload) {
+      rememberUserRisk();
+      saveSettings();
+      migratedV12 = true;
+      addLog(`⚙️ V12.0 otomatik geçiş: eski (${body.version || 'eski'}) risk ayarları yerine Max ${CONFIG.maxSlots} Slot | %${CONFIG.riskPct} Risk | ${CONFIG.leverage}x uygulandı.`, 'INFO');
     }
     history = body.history.slice(0, 500);
-    activePositions = Array.isArray(body.activePositions) ? body.activePositions.slice(0, Math.max(CONFIG.maxSlots, userRisk.maxSlots || 16)) : [];
+    activePositions = Array.isArray(body.activePositions) ? body.activePositions.slice(0, Math.max(CONFIG.maxSlots, 16)) : [];
     coinCooldowns = (body.coinCooldowns && typeof body.coinCooldowns === 'object') ? body.coinCooldowns : {};
     coinLossCount = (body.coinLossCount && typeof body.coinLossCount === 'object') ? body.coinLossCount : {};
     dailyArchive = (body.dailyArchive && typeof body.dailyArchive === 'object') ? body.dailyArchive : {};
@@ -1141,6 +1148,9 @@ async function restoreFromCloudVault() {
     return { ok: false, error: cloudVaultState.lastError };
   } finally {
     cloudVaultState.bootRestoring = false;
+    if (migratedV12) {
+      try { scheduleCloudBackup(false); } catch (e) {}
+    }
   }
 }
 
@@ -3222,7 +3232,7 @@ function simulateWhaleTrade15m(k, entryIdx, sig, riskUsd, forceSide = null) {
   const entryPx = isLong ? sig.closePx * 1.0002 : sig.closePx * 0.9998;
   const maker = Number(CONFIG.makerRate) || 0.0002;
   const taker = Number(CONFIG.feeRate) || 0.0005;
-  const nominal = riskUsd / ((slPct + 0.09) / 100);
+  const nominal = riskUsd / ((slPct + 0.12) / 100);
   const lockSpot = (pct) => isLong ? entryPx * (1 + pct / 100) : entryPx * (1 - pct / 100);
   let stopPrice = isLong ? entryPx * (1 - slPct / 100) : entryPx * (1 + slPct / 100);
   let beLocked = false;
@@ -3270,7 +3280,7 @@ function simulateWhaleTrade15m(k, entryIdx, sig, riskUsd, forceSide = null) {
       const fill = isLong ? stopPrice * (1 - 0.0002) : stopPrice * (1 + 0.0002);
       const fm = isLong ? ((fill - entryPx) / entryPx) * 100 : ((entryPx - fill) / entryPx) * 100;
       const grossPnl = nominal * (fm / 100);
-      const feeUsd = nominal * (maker + taker);
+      const feeUsd = nominal * (taker + taker);
       return packSim(
         fill, Number(bar[0]), b, Math.max(mae, -advMove), grossPnl, feeUsd,
         trailing ? '🔒 Runner İz Süren Kâr' : (beLocked ? '🛡️ Başabaş ($0 Risk)' : `🛑 Stop Loss (-%${slPct.toFixed(2)})`)
@@ -3284,7 +3294,7 @@ function simulateWhaleTrade15m(k, entryIdx, sig, riskUsd, forceSide = null) {
       const tpGoal = Number(sig.tpPctOverride) || (slPct * fixedTpMult);
       if (favMove >= tpGoal) {
         const grossPnl = nominal * (tpGoal / 100);
-        const feeUsd = nominal * (maker + maker);
+        const feeUsd = nominal * (taker + maker);
         const tpTag = sig.engine === 'EMA_REJ' ? 'EMA20 Limit TP' : 'BB Limit TP';
         return packSim(lockSpot(tpGoal), Number(bar[0]), b, mae, grossPnl, feeUsd, `🎯 ${tpTag} (+${fixedTpMult.toFixed(1)}R / +%${tpGoal.toFixed(2)})`);
       }
@@ -3292,7 +3302,7 @@ function simulateWhaleTrade15m(k, entryIdx, sig, riskUsd, forceSide = null) {
       const tpGoal = Number(sig.tpPctOverride) || (slPct * 1.35);
       if (favMove >= tpGoal) {
         const grossPnl = nominal * (tpGoal / 100);
-        const feeUsd = nominal * (maker + maker);
+        const feeUsd = nominal * (taker + maker);
         return packSim(lockSpot(tpGoal), Number(bar[0]), b, mae, grossPnl, feeUsd, `🎯 BB Dönüş Hedefi (+%${tpGoal.toFixed(2)})`);
       }
       if (mfe >= slPct * 0.85) {
@@ -3312,7 +3322,7 @@ function simulateWhaleTrade15m(k, entryIdx, sig, riskUsd, forceSide = null) {
       const tpGoal = slPct * moonMult;
       if (favMove >= tpGoal) {
         const grossPnl = nominal * (tpGoal / 100);
-        const feeUsd = nominal * (maker + maker);
+        const feeUsd = nominal * (taker + maker);
         return packSim(lockSpot(tpGoal), Number(bar[0]), b, mae, grossPnl, feeUsd, `🎯 ${moonMult.toFixed(1)}R Moonshot (+%${tpGoal.toFixed(2)})`);
       }
 
@@ -3336,7 +3346,7 @@ function simulateWhaleTrade15m(k, entryIdx, sig, riskUsd, forceSide = null) {
 
     if (b === maxBars || (entryIdx + b) === k.length - 1) {
       const grossPnl = nominal * (closeMove / 100);
-      const feeUsd = nominal * (maker + taker);
+      const feeUsd = nominal * (taker + taker);
       const hrsLbl = Math.round((maxBars * 15) / 60);
       return packSim(c, Number(bar[0]), b, mae, grossPnl, feeUsd, (entryIdx + b) === k.length - 1 ? '⏳ Açık (Son Mum)' : `⏱️ ${hrsLbl}s Süre Doldu`);
     }
@@ -3628,8 +3638,8 @@ function analyzeCoinForReplay(sym, k, meta, btcRegime, cutoffTs, mode) {
 
     // V11.5 SHIELD-15M PRO (Canlı + Replay 1-e-1: BB 2R [BOĞA] + Balina L/S [No-BE · S 24s<+2%] + EMA20 Reddi 2R [No-CHOP & BOĞA 24s<+2%] + Akıllı Scout [AYI]!)
     const volM = Number(meta.vol24M) || 0;
-    // 1. Öncelik: Sıkı BB Z-Score Aşırı Alım Dönüşü (YALNIZCA BTC BOĞA · ≥$10M LİKİT · SAF 2.0R LİMİT TP · RSI≥70, BBZ≥1.90, EMA≥1.30, tk≤46!)
-    if (btcReg === 'BULL' && volM >= 10 && takerFast <= 46 && btc15m <= 0.25 && btc15m >= -2.00 && cArr[i] < oArr[i] && rsiArr[i - 1] >= 69.5) {
+    // 1. Öncelik: BB Z-Score Aşırı Alım Dönüşü (V12.0'da KAPALI — boğa rallisinde tersine short açıp 8/8 stop yedi!)
+    if (false && btcReg === 'BULL' && volM >= 10 && takerFast <= 46 && btc15m <= 0.25 && btc15m >= -2.00 && cArr[i] < oArr[i] && rsiArr[i - 1] >= 69.5) {
       const sigBb = evaluateBbSnapback15m(k, i, btcReg, btc15m);
       if (sigBb && sigBb.approved) {
         seenEventKey.add(ts);
@@ -3823,8 +3833,8 @@ async function runHistoricalReplay(hours = 72, maxCoins = 120, opts = {}) {
   const cClamped = scope === 'all'
     ? 600
     : Math.max(15, Math.min(200, Math.round(Number(maxCoins) || (hClamped > 240 ? 110 : 170))));
-  const replayRiskPct = Math.max(1.0, Math.min(10.0, Number(CONFIG.riskPct) || 4.0));
-  const replayLev = Math.max(5, Math.min(50, Number(CONFIG.leverage) || 50));
+  const replayRiskPct = Math.max(1.0, Math.min(10.0, Number(CONFIG.riskPct) || 2.0));
+  const replayLev = Math.max(5, Math.min(50, Number(CONFIG.leverage) || 15));
   const replaySlots = Math.max(1, Math.min(20, Number(userRisk.maxSlots) || Number(CONFIG.maxSlots) || 16));
   const fixedRiskUsd = 10.0;
   const cacheKey = `${hClamped}:${scope}:${mode}:${cClamped}:${replayRiskPct}:${replayLev}:${replaySlots}`;
@@ -4106,10 +4116,10 @@ async function runHistoricalReplay(hours = 72, maxCoins = 120, opts = {}) {
           if (severeReplay) cbArmedReplay = true;
           else if (curDdReplay < 0.32) cbArmedReplay = false;
           const profitGuardReplay = !severeReplay && curDdReplay >= 0.32;
-          const liveSlotsReplay = severeReplay ? Math.min(replaySlots, 10) : (profitGuardReplay ? Math.min(replaySlots, 12) : replaySlots);
+          const liveSlotsReplay = severeReplay ? Math.min(replaySlots, 4) : (profitGuardReplay ? Math.min(replaySlots, 4) : replaySlots);
           const circMultReplay = severeReplay ? 0.50 : ((cbArmedReplay && curDdReplay >= 0.32) ? 0.75 : 1.0);
           const liveMaxAuxSlots = Math.max(1, liveSlotsReplay >= 12 ? (liveSlotsReplay - 2) : (liveSlotsReplay >= 6 ? (liveSlotsReplay - 2) : Math.min(3, liveSlotsReplay - 1)));
-          const liveMaxSameSide = liveSlotsReplay >= 14 ? Math.min(12, liveSlotsReplay - 4) : (liveSlotsReplay >= 6 ? (liveSlotsReplay - 2) : (liveSlotsReplay >= 4 ? 3 : liveSlotsReplay));
+          const liveMaxSameSide = liveSlotsReplay >= 14 ? Math.min(12, liveSlotsReplay - 4) : (liveSlotsReplay >= 6 ? (liveSlotsReplay - 2) : (liveSlotsReplay >= 5 ? 4 : Math.max(1, liveSlotsReplay - 1)));
           const liveMaxRejSlots = Math.max(2, Math.min(7, Math.floor(liveSlotsReplay * 0.45)));
           const liveMaxBbSlots = Math.max(2, Math.min(8, Math.floor(liveSlotsReplay * 0.50)));
           const liveMaxScoutSlots = Math.max(1, Math.min(3, Math.floor(liveSlotsReplay * 0.25)));
@@ -4119,7 +4129,7 @@ async function runHistoricalReplay(hours = 72, maxCoins = 120, opts = {}) {
           if (openSlots.filter(pSlot => pSlot.side === ev.side).length >= liveMaxSameSide) continue;
           if (ev.engine === 'EMA_REJ' && openSlots.filter(pSlot => pSlot.engine === 'EMA_REJ').length >= liveMaxRejSlots) continue;
           if (ev.engine === 'BB_MR' && (openSlots.filter(pSlot => pSlot.engine === 'BB_MR').length >= liveMaxBbSlots || (barBbTaken.get(ev.candleTs) || 0) >= 4)) continue;
-          if (ev.engine === 'WHALE_15M' && (barWhaleTaken.get(ev.candleTs) || 0) >= 3) continue;
+          if (ev.engine === 'WHALE_15M' && (barWhaleTaken.get(ev.candleTs) || 0) >= 2) continue;
           if (ev.engine === 'VOL_BO_L' && (openSlots.filter(pSlot => pSlot.engine === 'VOL_BO_L').length >= liveMaxVolBoSlots || (barVolBoTaken.get(ev.candleTs) || 0) >= 2)) continue;
           if (isScoutEng(ev.engine)) {
             if (ev.engine === 'SCOUT_S' && isNightScoutSBlocked(evEntryTs)) continue;
@@ -4138,9 +4148,9 @@ async function runHistoricalReplay(hours = 72, maxCoins = 120, opts = {}) {
           // V11.8 Pro: Gerçek orantılı eşit risk + çift kesintisiz kademeli devre kesici + VOL_BO_L dinamik güvenli kaldıraç!
           const guardMultReplay = Math.min(sessionMult, circMultReplay);
           const rawRiskUsd = Math.max(0.35, bal * (replayRiskPct / 100) * (ev.riskMult || 1.0) * guardMultReplay);
-          const reqNominal = rawRiskUsd / ((slPctEst + 0.09) / 100);
+          const reqNominal = rawRiskUsd / ((slPctEst + 0.12) / 100);
           const effLevReplay = ev.engine === 'VOL_BO_L'
-            ? Math.max(3, Math.min(replayLev, 12, Math.floor(45 / slPctEst)))
+            ? Math.max(3, Math.min(replayLev, 10, Math.floor(40 / slPctEst)))
             : Math.max(5, Math.min(replayLev, Math.floor(70 / slPctEst)));
           const reqMargin = reqNominal / effLevReplay;
           const bookedMargin = openSlots.reduce((acc, pSlot) => acc + (pSlot.margin || 0), 0);
@@ -4735,8 +4745,8 @@ async function scanLoop() {
         let whaleDiag = null;
         // V11.5 SHIELD-15M PRO (Rejim + BTC 15m/24s Kalkanı + No-BE Runner: BB 2R [BOĞA] · Balina L/S · EMA20 Reddi 2R [No-CHOP/24s<+2%] · Scout [AYI]!):
         if (vol24MNow >= 5) {
-          // 1. Öncelik: BB Z-Score Aşırı Alım Dönüşü (YALNIZCA BTC BOĞA · ≥$10M LİKİT · SAF 2.0R LİMİT TP · RSI≥70, BBZ≥1.90, EMA≥1.30, tk≤46!)
-          if (btcRegNow === 'BULL' && vol24MNow >= 10) {
+          // 1. Öncelik: BB Z-Score Aşırı Alım Dönüşü (V12.0'da KAPALI — boğa rallisinde tersine short açıp 8/8 stop yedi!)
+          if (false && btcRegNow === 'BULL' && vol24MNow >= 10) {
             const sigBb = evaluateBbSnapback15m(k15m, closedIdx, btcRegNow, btc15mNow);
             if (sigBb && sigBb.approved) sig = sigBb;
           }
@@ -4858,18 +4868,18 @@ async function scanLoop() {
 
         // 🚀 V11.8 EQUAL-RISK PRO: Çift kesintisiz gece/DD koruması (Math.min) + kademeli devre kesici + VOL_BO_L dinamik güvenli kaldıraç!
         const tradeSlPct = Number((sig.slPctOverride || Math.max(1.00, Math.min(2.80, sig.atr15 * 1.50))).toFixed(2));
-        const cfgRiskPct = Math.max(1.0, Math.min(10.0, Number(CONFIG.riskPct) || 4.0));
+        const cfgRiskPct = Math.max(1.0, Math.min(10.0, Number(CONFIG.riskPct) || 2.0));
         const sessionRiskMult = getSessionRiskMult(now);
         if (sessionRiskMult <= 0) continue;
         const cbRiskMult = getCircuitRiskMult();
         const guardRiskMult = Math.min(sessionRiskMult, cbRiskMult);
         const engineRiskMult = (Number(sig.riskMult) || 1.0) * guardRiskMult;
         const targetRiskUsd = Math.max(0.35, Number((balance * (cfgRiskPct / 100) * engineRiskMult).toFixed(2)));
-        const effectiveStopCostPct = tradeSlPct + 0.09;
+        const effectiveStopCostPct = tradeSlPct + 0.12;
         const targetNominal = targetRiskUsd / (effectiveStopCostPct / 100);
-        const levBase = Math.max(5, Math.min(50, Number(CONFIG.leverage) || 50));
+        const levBase = Math.max(5, Math.min(50, Number(CONFIG.leverage) || 15));
         const levNow = sig.engine === 'VOL_BO_L'
-          ? Math.max(3, Math.min(levBase, 12, Math.floor(45 / tradeSlPct)))
+          ? Math.max(3, Math.min(levBase, 10, Math.floor(40 / tradeSlPct)))
           : Math.max(5, Math.min(levBase, Math.floor(70 / tradeSlPct)));
         const maxAllowedMargin = Math.max(6.0, balance * 0.22);
         const tradeMargin = Number(Math.max(1.50, Math.min(maxAllowedMargin, targetNominal / levNow)).toFixed(2));
@@ -5067,9 +5077,9 @@ async function scanLoop() {
       let activeBbCount = activePositions.filter(p => p.strategy === 'BB_MR').length;
       let activeScoutCount = activePositions.filter(p => isScoutStrat(p.strategy)).length;
       let activeVolBoCount = activePositions.filter(p => p.strategy === 'VOL_BO_L').length;
-      const curMaxS = Number(CONFIG.maxSlots) || 16;
+      const curMaxS = Number(CONFIG.maxSlots) || 5;
       const maxAuxSlots = Math.max(1, curMaxS >= 12 ? (curMaxS - 2) : (curMaxS >= 6 ? (curMaxS - 2) : Math.min(3, curMaxS - 1)));
-      const maxSameSide = curMaxS >= 14 ? Math.min(12, curMaxS - 4) : (curMaxS >= 6 ? (curMaxS - 2) : (curMaxS >= 4 ? 3 : curMaxS));
+      const maxSameSide = curMaxS >= 14 ? Math.min(12, curMaxS - 4) : (curMaxS >= 6 ? (curMaxS - 2) : (curMaxS >= 5 ? 4 : Math.max(1, curMaxS - 1)));
       const maxRejSlots = Math.max(2, Math.min(7, Math.floor(curMaxS * 0.45)));
       const maxBbSlots = Math.max(2, Math.min(8, Math.floor(curMaxS * 0.50)));
       const maxScoutSlots = Math.max(1, Math.min(3, Math.floor(curMaxS * 0.25)));
@@ -5096,7 +5106,7 @@ async function scanLoop() {
         if (pick.side === 'SHORT' && activeShortCount >= maxSameSide) continue;
         if (pick.position.strategy === 'EMA_REJ' && activeRejCount >= maxRejSlots) continue;
         if (pick.position.strategy === 'BB_MR' && (activeBbCount >= maxBbSlots || barState.bbOpened >= 4)) continue;
-        if (pick.position.strategy === 'WHALE_15M' && barState.whaleOpened >= 3) continue;
+        if (pick.position.strategy === 'WHALE_15M' && barState.whaleOpened >= 2) continue;
         if (pick.position.strategy === 'VOL_BO_L' && (activeVolBoCount >= maxVolBoSlots || (barState.volBoOpened || 0) >= 2)) continue;
         if (isScoutStrat(pick.position.strategy)) {
           const scoutTargetThisBar = activePositions.length < 3 ? 1 : 0;
@@ -5109,7 +5119,7 @@ async function scanLoop() {
         if (finalMargin < 1.50) continue;
         finalMargin = Number(finalMargin.toFixed(2));
         if (finalMargin < pick.tradeMargin) {
-          const adjRiskUsd = Number((finalMargin * pick.position.leverage * ((pick.tradeSlPct + 0.09) / 100)).toFixed(2));
+          const adjRiskUsd = Number((finalMargin * pick.position.leverage * ((pick.tradeSlPct + 0.12) / 100)).toFixed(2));
           pick.radarTag = pick.radarTag.replace(/Risk: ~\$[\d\.]+/, `Risk: ~$${adjRiskUsd.toFixed(2)}`);
           pick.position.radarTag = pick.radarTag;
           pick.position.riskUsd = adjRiskUsd;
@@ -5239,7 +5249,7 @@ async function fastRiskLoop() {
       if (durMin >= 15 && (pos.cp15m === null || pos.cp15m === undefined)) { pos.cp15m = Number(move.toFixed(2)); stateChanged = true; }
 
       const nominalSize = pos.margin * pos.leverage;
-      const feeCost = nominalSize * ((Number(CONFIG.makerRate) || 0.0002) + CONFIG.feeRate);
+      const feeCost = nominalSize * (CONFIG.feeRate + CONFIG.feeRate);
       pos.feeUsd = feeCost;
       pos.slipUsd = 0;
       pos.grossPnl = nominalSize * (move / 100);
@@ -5313,7 +5323,7 @@ async function fastRiskLoop() {
       // 🛑 1. STOP LOSS VEYA KİLİTLİ STOP KONTROLÜ (EN YÜKSEK ÖNCELİK)
       // ========================================================
       const curNominal = pos.margin * pos.leverage;
-      const curFeeCost = curNominal * (makerRate + CONFIG.feeRate);
+      const curFeeCost = curNominal * (CONFIG.feeRate + CONFIG.feeRate);
       const isStopHit = (isLong && curP <= pos.stopPrice) || (!isLong && curP >= pos.stopPrice);
       if (isStopHit) {
         const fill = isLong ? pos.stopPrice * (1 - 0.0002) : pos.stopPrice * (1 + 0.0002);
@@ -5367,7 +5377,7 @@ async function fastRiskLoop() {
           : ((pos.entryPrice - pos.currentPrice) / pos.entryPrice) * 100;
         const exitFeeRate = (exitReason.includes('kâr alındı') || exitReason.includes('MOONSHOT')) ? makerRate : CONFIG.feeRate;
         pos.grossPnl = finalNominal * (finalMove / 100);
-        pos.feeUsd = finalNominal * (makerRate + exitFeeRate);
+        pos.feeUsd = finalNominal * (CONFIG.feeRate + exitFeeRate);
         pos.slipUsd = 0;
         pos.pnl = pos.grossPnl - pos.feeUsd;
         pos.roi = pos.margin > 0 ? (pos.pnl / pos.margin) * 100 : 0;
@@ -5645,9 +5655,9 @@ function closeTrade(pos, exitReason) {
     closeTimeMs: now,
     mfeUsd: Number(((margin * leverage) * ((pos.mfe || 0) / 100)).toFixed(2)),
     maeUsd: Number((-Math.abs((margin * leverage) * ((pos.mae || 0) / 100))).toFixed(2)),
-    riskUsd: pos.riskUsd != null ? Number(pos.riskUsd) : (pos.slPct != null ? Number(((margin * leverage) * ((Number(pos.slPct) + 0.09) / 100)).toFixed(2)) : null),
+    riskUsd: pos.riskUsd != null ? Number(pos.riskUsd) : (pos.slPct != null ? Number(((margin * leverage) * ((Number(pos.slPct) + 0.12) / 100)).toFixed(2)) : null),
     netR: (() => {
-      const rUsd = pos.riskUsd != null ? Number(pos.riskUsd) : (pos.slPct != null ? ((margin * leverage) * ((Number(pos.slPct) + 0.09) / 100)) : 0);
+      const rUsd = pos.riskUsd != null ? Number(pos.riskUsd) : (pos.slPct != null ? ((margin * leverage) * ((Number(pos.slPct) + 0.12) / 100)) : 0);
       return rUsd > 0 ? Number((totalTradePnl / rUsd).toFixed(2)) : null;
     })(),
     mfeR: (pos.slPct != null && Number(pos.slPct) > 0) ? Number(((pos.mfe || 0) / Number(pos.slPct)).toFixed(2)) : null,
@@ -6600,7 +6610,7 @@ function serveDashboardHtml() {
             <div class="param-input-wrap"><input type="number" id="inpSlots" min="1" max="20" value="${CONFIG.maxSlots}"><span class="param-unit">adet</span></div>
           </div>
           <div class="param-card" title="Limitsiz bileşik kasa riski (%1–%10): Bakiye büyüdükçe işlem boyutu otomatik katlanır">
-            <div class="param-header"><span>İŞLEM RİSKİ</span><span id="stRiskUsd">~$${(parseFloat(stats.balance || 100) * ((Number(CONFIG.riskPct) || 4.0) / 100)).toFixed(2)}</span></div>
+            <div class="param-header"><span>İŞLEM RİSKİ</span><span id="stRiskUsd">~$${(parseFloat(stats.balance || 100) * ((Number(CONFIG.riskPct) || 2.0) / 100)).toFixed(2)}</span></div>
             <div class="param-input-wrap"><input type="number" id="inpRiskPct" step="0.1" min="1" max="10" value="${CONFIG.riskPct}"><span class="param-unit">%</span></div>
           </div>
           <div class="param-card">
@@ -6613,11 +6623,11 @@ function serveDashboardHtml() {
           </div>
         </div>
 
-        <div class="sidebar-section-title">⚡ V11.9 TURBO-50X (CORE3)</div>
+        <div class="sidebar-section-title">🧭 V12.0 CLEAN TREND (2 MOTOR)</div>
         <div class="sidebar-plan-card">
-          <div class="sidebar-plan-row">⏱️ <b>Saf Binance 15m (:00/:15/:30/:45):</b> Sıfır ara mum gürültüsü · <b>60dk soğuma</b> · <b>72s Toksik Koin Karantinası (≥3 işl ≤-2R ➔ 24s)</b>.</div>
-          <div class="sidebar-plan-row">🐋 <b>3 Çekirdek Motor (CORE3):</b> <b>BB 2.2R (Boğa)</b> · <b>Balina SHORT (Ayı, No-BE)</b> · <b>⚡ VOL_BO LONG (Hiper-Vol 2×ATR)</b> · <i>Scout / WHALE_L / EMA_REJ kapalı</i>.</div>
-          <div class="sidebar-plan-row">🔥 <b>Turbo-50x Risk:</b> <b>%4.0 Bileşik Risk</b> · <b>50x Dinamik Tavan</b> (SL≤%1.40 ➔ tam 50x, ≥%0.20 likidasyon payı) · <b>Gece %100</b> · <b>DD Kalkanı -%45</b>.</div>
+          <div class="sidebar-plan-row">⏱️ <b>Saf Binance 15m + Dürüst Taker (%0.05+%0.05):</b> Sıfır komisyon illüzyonu · <b>60dk soğuma</b> · <b>72s Toksik Koin Karantinası</b>.</div>
+          <div class="sidebar-plan-row">🐋 <b>Yalnızca Trend Yönü (2 Motor):</b> <b>Balina SHORT (Ayı, No-BE)</b> + <b>⚡ VOL_BO LONG (Hiper-Vol 2×ATR)</b> · <i>BB_MR / WHALE_L / EMA_REJ / Scout kapalı</i>.</div>
+          <div class="sidebar-plan-row">🛡️ <b>Korelasyon &amp; Risk Zırhı:</b> <b>Max 5 Slot</b> (aynı yön max 4 · mum başı max 2) · <b>%2.0 Risk</b> · <b>15x Güvenli Kaldıraç</b> · <b>DD Kalkanı -%45</b>.</div>
         </div>
 
         <details id="cloudVaultDetails" style="margin-top:8px; background:var(--panel2); border:1px solid var(--border); border-radius:8px; padding:7px 9px;">
