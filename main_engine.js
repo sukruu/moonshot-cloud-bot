@@ -21,9 +21,9 @@ const sideOf = (p) => (p.qty > 0 ? 'LONG' : 'SHORT');
 const signed = (v) => `${v < 0 ? '-' : '+'}%${Math.abs(v).toFixed(1)}`;
 const tag = (p) => `[${SLEEVES[p.sleeve].label} ${sideOf(p)} | ${SLEEVES[p.sleeve].days}g ${signed(p.signalPct || 0)}]`;
 
-/** Kapanan pozisyon -> geçmiş kaydı. ROI, 2x teminata göredir. */
+/** Kapanan pozisyon -> geçmiş kaydı. ROI, pozisyonun en büyük hâlinin 2x teminatına göredir. */
 function toHistoryRecord(p) {
-  const notional = Math.abs(p.qty) * p.entryPrice, margin = notional / 2;
+  const notional = Math.max(p.peakNotional || 0, Math.abs(p.qty) * p.entryPrice), margin = notional / 2;
   return {
     symbol: p.symbol, side: sideOf(p), entryPrice: p.entryPrice, exitPrice: p.currentPrice,
     entryTimeMs: p.openedAt, closeTimeMs: p.closedAt, durationMin: Math.round((p.closedAt - p.openedAt) / 60000),
@@ -35,7 +35,7 @@ function toHistoryRecord(p) {
 }
 
 /**
- * host: sunucudaki kasa — getBalance, setBalance, addTrade, save, onDecision ve
+ * host: sunucudaki kasa — getBalance, setBalance, addTrade, save, onDecision, onLiquidated ve
  * closeLegacyPositions (eski motordan açık kalanları kapatır; hepsi kapandıysa true).
  */
 function createMainEngine({ host, ...deps }) {
@@ -43,6 +43,7 @@ function createMainEngine({ host, ...deps }) {
     ...deps, config: CONFIG, stateFile: 'main_engine_state.json', title: '📡 [8+8]',
     onTradeClosed: (p) => host.addTrade(toHistoryRecord(p)),
     onDecision: host.onDecision,
+    onLiquidated: (x) => { if (host.onLiquidated) host.onLiquidated(x); },
     onStateChanged: () => { host.setBalance(lab.account().settled); host.save(); }
   });
   let starting = false;
@@ -58,7 +59,8 @@ function createMainEngine({ host, ...deps }) {
       starting = true;
       try {
         if (!(await host.closeLegacyPositions())) return;
-        lab.start(host.getBalance());
+        if (!lab.account().started && !(host.getBalance() > 0)) return; // boş kasayla başlamaz; getStatus nedenini söyler
+        if (!lab.account().started) lab.start(host.getBalance()); // bu arada yedek yüklenmiş olabilir
       } finally { starting = false; }
     }
     await lab.tick();
@@ -66,10 +68,11 @@ function createMainEngine({ host, ...deps }) {
 
   function getStatus() {
     const a = lab.account(), s = lab.getPublicStatus();
+    const empty = !a.started && !(host.getBalance() > 0);
     return {
       started: a.started, equity: a.started ? a.equity : host.getBalance(), openPnl: a.positions.reduce((t, p) => t + p.net, 0),
-      grossX: s.stats.grossX, longX: s.stats.longX, shortX: s.stats.shortX, btc: s.btc, stopped: a.liquidated,
-      nextTrendStr: s.nextTrendStr, nextBasketStr: s.nextBasketStr, lastError: s.lastError,
+      grossX: s.stats.grossX, longX: s.stats.longX, shortX: s.stats.shortX, btc: s.btc, stopped: a.liquidated || empty,
+      nextTrendStr: s.nextTrendStr, nextBasketStr: s.nextBasketStr, lastError: empty ? 'Kasa boş: motor başlamıyor. Devam etmek için SIFIRLA düğmesini kullan.' : s.lastError,
       startedStr: s.startedStr, costUsd: s.stats.totalCostUsd, fundingUsd: s.stats.totalFundingUsd,
       positions: a.positions.map((p) => ({
         symbol: p.symbol, side: sideOf(p), sleeve: SLEEVES[p.sleeve].label, signalPct: p.signalPct, signalDays: SLEEVES[p.sleeve].days,

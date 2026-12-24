@@ -8,6 +8,7 @@
  */
 
 const http = require('http');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
@@ -60,6 +61,7 @@ const mainEngine = createMainEngine({
     closeLegacyPositions: () => closeLegacyPositions(),
     addTrade: (t) => addMainTrade(t),
     onDecision: (d) => notifyMainDecision(d),
+    onLiquidated: (x) => notifyLiquidated(x),
     save: () => {
       try { fs.writeFileSync(HISTORY_FILE, JSON.stringify(history.slice(0, 500), null, 2), 'utf8'); } catch (e) {}
       persistState();
@@ -491,7 +493,11 @@ function loadWhatsAppConfig() {
     }
   } catch (e) {}
 
-  // Render Environment Variables varsa her zaman en yüksek önceliğe sahiptir (deploy sonrası silinmez!)
+  applyNotifyEnv();
+}
+
+/** Render Environment Variables varsa her zaman en yüksek önceliğe sahiptir (deploy sonrası silinmez!) */
+function applyNotifyEnv() {
   const envTopic = normalizeNtfyTopic(process.env.NTFY_TOPIC || '');
   const envNtfySrv = String(process.env.NTFY_SERVER || '').trim();
   const envPhone = normalizeWhatsAppPhone(process.env.WHATSAPP_PHONE || '');
@@ -506,6 +512,14 @@ function loadWhatsAppConfig() {
   if (envEn !== undefined) whatsappCfg.enabled = !/^(0|false|no|off)$/i.test(String(envEn).trim());
   if (envClose !== undefined) whatsappCfg.onClose = !/^(0|false|no|off)$/i.test(String(envClose).trim());
   if (envOpen !== undefined) whatsappCfg.onOpen = /^(1|true|yes|on)$/i.test(String(envOpen).trim());
+}
+
+/** Aç/kapa tercihleri bulut yedeğinde durur; telefon, anahtar ve kanal adı yedeğe yazılmaz */
+const notifyPrefs = () => ({ enabled: whatsappCfg.enabled, onClose: whatsappCfg.onClose, onOpen: whatsappCfg.onOpen });
+function restoreNotifyPrefs(saved) {
+  if (!saved || typeof saved !== 'object') return;
+  saveWhatsAppConfig({ enabled: saved.enabled, onClose: saved.onClose, onOpen: saved.onOpen });
+  applyNotifyEnv();
 }
 
 function saveWhatsAppConfig(patch = {}) {
@@ -536,6 +550,7 @@ function saveWhatsAppConfig(patch = {}) {
       savedAt: Date.now()
     }, null, 2), 'utf8');
   } catch (e) {}
+  scheduleCloudBackup(false);
 }
 
 function getWhatsAppPublicState() {
@@ -694,7 +709,7 @@ function notifyTradeClosed(trade) {
     `📍 Fiyat: $${formatWaPrice(trade.entryPrice)} ➔ $${formatWaPrice(trade.exitPrice)}`,
     `📈 Zirve (MFE): +%${Number(trade.mfe || 0).toFixed(2)} · Süre: ${trade.durationMin || 0} dk`,
     `🏁 Neden: ${reasonShort}`,
-    `💰 Güncel Kasa: ${st.equity} (${st.totalTrades} işlem · %${st.winRate} WR)`
+    `💰 Güncel Kasa: $${st.equity} (${st.totalTrades} işlem · %${st.winRate} WR)`
   ];
 
   if (hasNtfy) {
@@ -724,6 +739,15 @@ function notifyMainDecision(d) {
   const title = `📡 8+8 ${d.sleeve === 'TREND' ? 'trend' : 'sepet'} kararı: ${d.opened.length} açıldı, ${d.closed.length} kapandı`;
   const message = [`Açılan: ${names(d.opened)}`, `Kapanan: ${names(d.closed)}`, `💰 Kasa: $${d.equity.toFixed(2)} · Büyüklük: ${d.gross}x`].join('\n');
   if (whatsappCfg.ntfyTopic) sendNtfyNotification({ title, message, priority: 3, tags: ['bar_chart'] }).catch(() => {});
+  if (whatsappCfg.phone && whatsappCfg.apiKey) sendWhatsAppMessage(`${title}\n${message}`).catch(() => {});
+}
+
+/** Kasa pozisyonları taşıyamayıp motor durduğunda: işlem tercihlerinden bağımsız, acil uyarı */
+function notifyLiquidated({ equity, closed }) {
+  if (!whatsappCfg.enabled) return;
+  const title = '🛑 KASA BATTI: motor durdu';
+  const message = `${closed} pozisyonun hepsi kapatıldı.\n💰 Kalan kasa: $${equity.toFixed(2)}\nYeniden başlatmak için sitedeki SIFIRLA düğmesi gerekir.`;
+  if (whatsappCfg.ntfyTopic) sendNtfyNotification({ title, message, priority: 5, tags: ['rotating_light'] }).catch(() => {});
   if (whatsappCfg.phone && whatsappCfg.apiKey) sendWhatsAppMessage(`${title}\n${message}`).catch(() => {});
 }
 
@@ -934,7 +958,7 @@ const cloudVaultState = {
   inFlight: false,
   pending: false,
   pendingForceEmpty: false,
-  bootRestoring: false,
+  restorePending: false, // yedek henüz okunamadı: motor çalışmaz, yedeğe yazılmaz
   dirty: false,
   timer: null
 };
@@ -956,7 +980,8 @@ function getCloudVaultPublicState() {
     lastPullAt: cloudVaultState.lastPullAt,
     lastError: cloudVaultState.lastError,
     pushCount: cloudVaultState.pushCount,
-    inFlight: cloudVaultState.inFlight
+    inFlight: cloudVaultState.inFlight,
+    restorePending: cloudVaultState.restorePending
   };
 }
 
@@ -992,6 +1017,7 @@ function buildCloudBackupPayload() {
     dailyArchive,
     circuitRecoveryArmed,
     ...retired,
+    notify: notifyPrefs(),
     mainEngine: mainEngine.exportState(),
     history: history.slice(0, 500)
   };
@@ -999,7 +1025,8 @@ function buildCloudBackupPayload() {
 
 async function pushToCloudVault(forceEmpty = false) {
   const cfg = getCloudVaultConfig();
-  if (!cfg.enabled || cloudVaultState.bootRestoring) return { ok: false, skipped: true };
+  if (!cfg.enabled) return { ok: false, skipped: true };
+  if (cloudVaultState.restorePending) return { ok: false, skipped: true, reason: 'Eski yedek henüz okunamadı; üzerine yazılmıyor.' };
   const nbHasData = Boolean(retired.neutralBasket && retired.neutralBasket.rebalanceCount > 0);
   const isEmptyFresh = !nbHasData && history.length === 0 && mainEngine.getStatus().positions.length === 0 && Math.abs(balance - (CONFIG.initialBalance || 100)) < 0.01;
   if (isEmptyFresh && !forceEmpty) return { ok: false, skipped: true, reason: 'empty_guard' };
@@ -1048,7 +1075,7 @@ async function pushToCloudVault(forceEmpty = false) {
 
 function scheduleCloudBackup(immediate = false, forceEmpty = false) {
   const cfg = getCloudVaultConfig();
-  if (!cfg.enabled || cloudVaultState.bootRestoring) return;
+  if (!cfg.enabled || cloudVaultState.restorePending) return;
   cloudVaultState.dirty = true;
   if (forceEmpty) cloudVaultState.pendingForceEmpty = true;
   if (cloudVaultState.timer) {
@@ -1066,11 +1093,12 @@ function scheduleCloudBackup(immediate = false, forceEmpty = false) {
   }, delayMs);
 }
 
+/** Yedeği bir kez okumayı dener. Okunamazsa restorePending açık kalır; keepRestoring yeniden dener. */
 async function restoreFromCloudVault() {
   const cfg = getCloudVaultConfig();
   if (!cfg.enabled) return { ok: false, skipped: true, reason: 'not_configured' };
-  if (history.length > 0 || activePositions.length > 0) return { ok: false, skipped: true, reason: 'local_state_present' };
-  cloudVaultState.bootRestoring = true;
+  if (!cloudVaultState.restorePending && (history.length > 0 || activePositions.length > 0)) return { ok: false, skipped: true, reason: 'local_state_present' };
+  cloudVaultState.restorePending = true;
   let migratedV12 = false;
   try {
     const resp = await fetchWithTimeout(`https://api.github.com/gists/${encodeURIComponent(cfg.gistId)}`, {
@@ -1092,6 +1120,7 @@ async function restoreFromCloudVault() {
     }
     const body = JSON.parse(rawContent);
     if (!body || !Array.isArray(body.history)) throw new Error('Geçersiz bulut yedek formatı');
+    if (!cloudVaultState.restorePending) return { ok: false, skipped: true, reason: 'superseded' }; // beklerken kullanıcı kasayı sıfırladı ya da yedek yükledi
     const isV12Payload = body.version === 'V12.0';
     if (!settingsCustomized && isV12Payload && body.userRisk && typeof body.userRisk === 'object') {
       const cleanUr = sanitizeSettings({
@@ -1117,6 +1146,7 @@ async function restoreFromCloudVault() {
     dailyArchive = (body.dailyArchive && typeof body.dailyArchive === 'object') ? body.dailyArchive : {};
     circuitRecoveryArmed = Boolean(body.circuitRecoveryArmed);
     keepRetired(body);
+    restoreNotifyPrefs(body.notify);
     if (body.resetEpoch) resetEpoch = body.resetEpoch;
     if (body.initialBalance && !isNaN(body.initialBalance)) CONFIG.initialBalance = parseFloat(body.initialBalance);
     if (body.balance !== undefined && !isNaN(body.balance)) {
@@ -1136,17 +1166,26 @@ async function restoreFromCloudVault() {
     try { runCourtSession(); } catch (e) {}
     cloudVaultState.lastPullAt = Date.now();
     cloudVaultState.lastError = null;
+    cloudVaultState.restorePending = false;
     addLog(`☁️ [BULUT YEDEK KURTARILDI]: $${balance.toFixed(2)} Bakiye · ${history.length} İşlem · ${activePositions.length + mainEngine.getStatus().positions.length} Açık Pozisyon otomatik yüklendi!`, 'RESTORE');
     return { ok: true, balance, restored: history.length, restoredPositions: activePositions.length };
   } catch (err) {
-    cloudVaultState.lastError = err && err.message ? err.message : String(err);
-    addLog(`⚠️ [BULUT YEDEK OKUMA]: ${cloudVaultState.lastError}`, 'WARN');
-    return { ok: false, error: cloudVaultState.lastError };
+    const msg = err && err.message ? err.message : String(err);
+    if (msg !== cloudVaultState.lastError) addLog(`⚠️ [BULUT YEDEK OKUMA]: ${msg} — motor bekliyor, yeniden denenecek`, 'WARN');
+    cloudVaultState.lastError = msg;
+    return { ok: false, error: msg };
   } finally {
-    cloudVaultState.bootRestoring = false;
     if (migratedV12) {
       try { scheduleCloudBackup(false); } catch (e) {}
     }
+  }
+}
+
+/** Yedek okunana ya da kullanıcı kasayı sıfırlayana kadar dener (5 sn'den başlayıp en çok dakikada bir) */
+async function keepRestoring() {
+  for (let waitMs = 5000; cloudVaultState.restorePending; waitMs = Math.min(60000, waitMs * 2)) {
+    await new Promise(r => setTimeout(r, waitMs));
+    if (cloudVaultState.restorePending) await restoreFromCloudVault();
   }
 }
 
@@ -1218,7 +1257,7 @@ function getTradeRadarFields(trade) {
     }
 
     const sigMatch = trade.radarTag.match(/-\s*([^\s\]]+(?:\s+[^\s\]]+)?)/);
-    if (sigMatch) signal = sigMatch[1];
+    if (sigMatch && !signal) signal = sigMatch[1]; // kayıtta ad varsa etiketten tahmin edilmez
   }
 
   return { chg3h, vol3hM, chg24h, range3h, taker, signal };
@@ -5289,6 +5328,16 @@ function serveDashboardHtml() {
   </style>
 </head>
 <body>
+  <dialog id="pwDialog" style="margin:auto; background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:10px; padding:16px; width:min(320px, 90vw);">
+    <form method="dialog" style="display:grid; gap:10px;">
+      <label for="pwInput" id="pwMsg" style="font-size:13px; font-weight:700;"></label>
+      <input type="password" id="pwInput" autocomplete="current-password" style="width:100%; box-sizing:border-box; background:var(--panel2); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:9px; font-size:16px;">
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+        <button type="submit" value="ok" class="btn-action">Onayla</button>
+        <button type="submit" value="" formnovalidate class="btn-action btn-secondary">Vazgeç</button>
+      </div>
+    </form>
+  </dialog>
   <div class="container">
     <div class="dashboard" id="liveView">
       <!-- SOL PANEL: MOTOR KONTROLÜ -->
@@ -5365,11 +5414,11 @@ function serveDashboardHtml() {
             <span class="perf-mini-val" id="stProfitFactor" style="color:${parseFloat(stats.profitFactor) >= 1 ? 'var(--green)' : 'var(--red)'};">PF ${stats.profitFactor}</span>
           </div>
           <div class="perf-mini-card" title="Tek işlemde en yüksek net kazanç">
-            <span class="perf-mini-label">En İyi · <span id="stBestSym">${stats.bestTradeSym}</span></span>
+            <span class="perf-mini-label">En İyi · <span id="stBestSym">${escapeHtml(stats.bestTradeSym)}</span></span>
             <span class="perf-mini-val" id="stBestTrade" style="color:${parseFloat(stats.bestTradeUsd) >= 0 ? 'var(--green)' : 'var(--red)'};">${parseFloat(stats.bestTradeUsd) >= 0 ? '+$' : '-$'}${Math.abs(parseFloat(stats.bestTradeUsd)).toFixed(2)}</span>
           </div>
           <div class="perf-mini-card" title="Tek işlemde en yüksek net zarar">
-            <span class="perf-mini-label">En Kötü · <span id="stWorstSym">${stats.worstTradeSym}</span></span>
+            <span class="perf-mini-label">En Kötü · <span id="stWorstSym">${escapeHtml(stats.worstTradeSym)}</span></span>
             <span class="perf-mini-val" id="stWorstTrade" style="color:${parseFloat(stats.worstTradeUsd) < 0 ? 'var(--red)' : 'var(--green)'};">${parseFloat(stats.worstTradeUsd) >= 0 ? '+$' : '-$'}${Math.abs(parseFloat(stats.worstTradeUsd)).toFixed(2)}</span>
           </div>
         </div>
@@ -5738,8 +5787,11 @@ function serveDashboardHtml() {
         setEl('enNextBasket', en.nextBasketStr);
         setEl('enNextTrend', en.nextTrendStr);
         setEl('enTrend', !en.btc ? 'ilk karar bekleniyor' : (en.btc.ok ? 'açık: BTC ortalamanın üstünde' : 'nakitte: BTC ortalamanın altında'));
-        setEl('enError', en.lastError ? '⚠️ ' + en.lastError : '');
-        document.getElementById('enError').style.display = en.lastError ? 'block' : 'none';
+        const waiting = data.cloudVault.restorePending;
+        if (waiting) { setEl('stBalance', '…'); setEl('stPnl', 'Yedek bekleniyor'); }
+        const problem = waiting ? 'Bulut yedeği okunamadı, motor bekliyor. Yeniden deneniyor; kasa ve geçmiş yedek gelince görünecek.' : en.lastError;
+        setEl('enError', problem ? '⚠️ ' + problem : '');
+        document.getElementById('enError').style.display = problem ? 'block' : 'none';
         const actCnt = Number(data.stats.activeCount) || 0;
         document.getElementById("stTotalTrades").innerText = data.stats.totalTrades + (actCnt > 0 ? (' (+' + actCnt + ' Açık)') : '');
         document.getElementById("stWinRate").innerText = '%' + data.stats.winRate;
@@ -5784,11 +5836,11 @@ function serveDashboardHtml() {
         const liveSt = document.getElementById("liveStatus");
         if (liveSt) {
           const on = data.stats.botActive !== false;
-          liveSt.innerText = on ? 'ÇALIŞIYOR' : 'DURDU';
-          liveSt.className = 'status-pill ' + (on ? 'green' : '');
+          liveSt.innerText = waiting ? 'BEKLİYOR' : on ? 'ÇALIŞIYOR' : 'DURDU';
+          liveSt.className = 'status-pill ' + (waiting ? 'amber' : on ? 'green' : '');
         }
         document.getElementById("posCount").innerText = data.stats.activeCount;
-        document.getElementById("histCount").innerText = data.history.length;
+        document.getElementById("histCount").innerText = data.historyCount;
 
         const btcEl = document.getElementById("btcVal");
         btcEl.innerText = data.stats.btcTrend;
@@ -5817,7 +5869,7 @@ function serveDashboardHtml() {
             return \`
               <tr style="border-left: 2px solid \${isLong ? 'var(--green)' : 'var(--red)'};">
                 <td style="color:var(--muted);font-weight:700;">\${idx+1}</td>
-                <td><span style="font-family:'JetBrains Mono'; font-weight:900; font-size:13px;">\${p.symbol}</span> <span class="badge-strat" style="font-size:8.5px; padding:1px 5px;">\${p.sleeve}</span></td>
+                <td><span style="font-family:'JetBrains Mono'; font-weight:900; font-size:13px;">\${escapeHtml(p.symbol)}</span> <span class="badge-strat" style="font-size:8.5px; padding:1px 5px;">\${escapeHtml(p.sleeve)}</span></td>
                 <td><span class="\${isLong ? 'badge-side-long' : 'badge-side-short'}">\${isLong ? '▲ LONG' : '▼ SHORT'}</span></td>
                 <td title="Son \${p.signalDays} gündeki fiyat değişimi">\${pct(p.signalPct, 1)} <span style="color:var(--muted);font-size:9.5px;">(\${p.signalDays} gün)</span></td>
                 <td>$\${p.notional.toFixed(2)}</td>
@@ -5836,9 +5888,9 @@ function serveDashboardHtml() {
               <div class="pos-card-mobile \${isLong ? 'card-long' : 'card-short'}">
                 <div class="pos-card-header">
                   <div style="display:flex;align-items:center;gap:6px;">
-                    <span class="pos-card-sym">\${p.symbol}</span>
+                    <span class="pos-card-sym">\${escapeHtml(p.symbol)}</span>
                     <span class="\${isLong ? 'badge-side-long' : 'badge-side-short'}">\${isLong ? '▲ LONG' : '▼ SHORT'}</span>
-                    <span class="badge-strat" style="font-size:8.5px;padding:1px 5px;">\${p.sleeve}</span>
+                    <span class="badge-strat" style="font-size:8.5px;padding:1px 5px;">\${escapeHtml(p.sleeve)}</span>
                   </div>
                   <span class="\${p.pnl >= 0 ? 'badge-pnl-pos' : 'badge-pnl-neg'}" style="font-size:13px;font-weight:900;">\${usd(p.pnl)}</span>
                 </div>
@@ -5865,12 +5917,12 @@ function serveDashboardHtml() {
             return \`
               <tr>
                 <td style="color:var(--muted);font-weight:700;">\${idx+1}</td>
-                <td style="color:var(--muted);font-size:10px;">\${h.time}</td>
-                <td style="font-weight:800;color:var(--text);font-family:'JetBrains Mono';">\${h.symbol}</td>
-                <td><span class="\${h.side === 'LONG' ? 'badge-side-long' : 'badge-side-short'}">\${h.side}</span></td>
-                <td><span class="badge-signal \${sig.badgeClass}" title="\${escapeHtml(sig.full)}">\${sig.short}</span></td>
+                <td style="color:var(--muted);font-size:10px;">\${escapeHtml(h.time)}</td>
+                <td style="font-weight:800;color:var(--text);font-family:'JetBrains Mono';">\${escapeHtml(h.symbol)}</td>
+                <td><span class="\${h.side === 'LONG' ? 'badge-side-long' : 'badge-side-short'}">\${escapeHtml(h.side)}</span></td>
+                <td><span class="badge-signal \${sig.badgeClass}" title="\${escapeHtml(sig.full)}">\${escapeHtml(sig.short)}</span></td>
                 <td style="color:var(--muted);font-size:10px;">\${fmtDuration(h.durationMin)}</td>
-                <td><span class="badge-exit \${exit.badgeClass}" title="\${escapeHtml(exit.full)}">\${exit.short}</span></td>
+                <td><span class="badge-exit \${exit.badgeClass}" title="\${escapeHtml(exit.full)}">\${escapeHtml(exit.short)}</span></td>
                 <td style="color:var(--green);font-weight:800;">+\${(h.mfe || 0).toFixed(2)}%</td>
                 <td style="color:\${isWin ? 'var(--green)' : 'var(--red)'};font-weight:800;">\${isWin ? '+' : ''}$\${(h.pnl || 0).toFixed(2)}</td>
                 <td style="color:\${isWin ? 'var(--green)' : 'var(--red)'};font-weight:800;">\${isWin ? '+' : ''}%\${(h.roi || 0).toFixed(1)}</td>
@@ -5895,19 +5947,19 @@ function serveDashboardHtml() {
                 <div class="hist-card-mobile \${isWin ? 'hist-win' : 'hist-loss'}">
                   <div class="hist-card-top">
                     <div style="display:flex;align-items:center;gap:5px;">
-                      <span class="hist-card-sym">\${h.symbol}</span>
-                      <span class="\${isLong ? 'badge-side-long' : 'badge-side-short'}">\${h.side}</span>
-                      <span class="hist-card-time">\${h.time}</span>
+                      <span class="hist-card-sym">\${escapeHtml(h.symbol)}</span>
+                      <span class="\${isLong ? 'badge-side-long' : 'badge-side-short'}">\${escapeHtml(h.side)}</span>
+                      <span class="hist-card-time">\${escapeHtml(h.time)}</span>
                     </div>
                     <span class="\${isWin ? 'badge-pnl-pos' : 'badge-pnl-neg'}" style="font-weight:900;font-size:12px;">
                       \${isWin ? '+' : ''}$\${(h.pnl || 0).toFixed(2)} (\${isWin ? '+' : ''}%\${(h.roi || 0).toFixed(1)})
                     </span>
                   </div>
                   <div class="hist-card-mid">
-                    <span class="badge-exit \${exit.badgeClass}" title="\${escapeHtml(exit.full)}">\${exit.short}</span>
+                    <span class="badge-exit \${exit.badgeClass}" title="\${escapeHtml(exit.full)}">\${escapeHtml(exit.short)}</span>
                   </div>
                   <div class="hist-card-bot">
-                    <span class="badge-signal \${sig.badgeClass}" title="\${escapeHtml(sig.full)}">\${sig.short}</span>
+                    <span class="badge-signal \${sig.badgeClass}" title="\${escapeHtml(sig.full)}">\${escapeHtml(sig.short)}</span>
                     <span style="color:var(--muted);font-size:9.5px;">MFE: <b style="color:var(--green)">+\${(h.mfe || 0).toFixed(2)}%</b> • \${fmtDuration(h.durationMin)}</span>
                   </div>
                 </div>
@@ -5930,26 +5982,45 @@ function serveDashboardHtml() {
       }).join('');
     }
 
+    // 🔑 Değiştiren işlemler: sunucu şifre isterse sorar. Şifre yalnızca bu sekme açıkken bellekte durur.
+    let adminPassword = '';
+    function askPassword(msg) {
+      const dlg = document.getElementById('pwDialog'), inp = document.getElementById('pwInput');
+      document.getElementById('pwMsg').innerText = msg;
+      inp.value = '';
+      dlg.showModal();
+      return new Promise(function(done) {
+        const finish = function(v) { inp.value = ''; done(v); };
+        dlg.querySelector('form').onsubmit = function(e) { finish(e.submitter && e.submitter.value === 'ok' ? inp.value.trim() : ''); };
+        dlg.oncancel = function() { finish(''); }; // Esc
+      });
+    }
+    async function adminPost(path, body) {
+      for (;;) {
+        const headers = { 'Content-Type': 'application/json' };
+        if (adminPassword) headers['X-Admin-Password'] = encodeURIComponent(adminPassword);
+        const res = await fetch(path, { method: 'POST', headers: headers, body: JSON.stringify(body || {}) });
+        if (res.status !== 401) return await res.json();
+        adminPassword = await askPassword(adminPassword ? 'Şifre yanlış, tekrar dene.' : 'Bu işlem için yönetici şifresi gerekiyor.');
+        if (!adminPassword) return { ok: false, error: 'Şifre girilmedi.' };
+      }
+    }
+
     async function resetBalance() {
       if (!confirm("DİKKAT: Bakiye $100.00 olarak sıfırlanacak ve tüm geçmiş kalıcı olarak silinecektir. Emin misiniz?")) return;
+      let data;
+      try { data = await adminPost('/api/reset-balance?amount=100'); } catch (e) { data = { error: 'Sunucuya ulaşılamadı.' }; }
+      if (!data.ok) { alert('Sıfırlanmadı: ' + data.error); return; }
       window.isResetting = true;
       try {
-        const savedWa = localStorage.getItem('moon_wa_cfg');
         localStorage.clear();
-        if (savedWa) localStorage.setItem('moon_wa_cfg', savedWa);
         sessionStorage.clear();
-        const res = await fetch('/api/reset-balance?amount=100');
-        const data = await res.json();
-        if (data && data.resetEpoch) {
-          localStorage.setItem('moon_reset_epoch', data.resetEpoch.toString());
-        }
+        localStorage.setItem('moon_reset_epoch', data.resetEpoch.toString());
       } catch (e) {}
       window.location.replace(window.location.origin + window.location.pathname + '?reset=' + Date.now());
     }
 
     // 🔔 MOBİL BİLDİRİM (ntfy + CallMeBot) ARAYÜZ & SENKRON
-    const LS_WA = 'moon_wa_cfg';
-    let waAutoSynced = false;
     function generateNtfyTopic() {
       const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
       let rnd = '';
@@ -5992,8 +6063,7 @@ function serveDashboardHtml() {
       const btn = document.getElementById('btnCloudBackupNow');
       if (btn) btn.disabled = true;
       try {
-        const res = await fetch('/api/cloud-backup-now', { method: 'POST' });
-        const d = await res.json();
+        const d = await adminPost('/api/cloud-backup-now');
         if (meta) {
           meta.dataset.sticky = '1';
           meta.style.color = d.ok ? 'var(--green)' : 'var(--amber)';
@@ -6041,23 +6111,6 @@ function serveDashboardHtml() {
         const ch = [wa.ntfyTopicMasked ? ('ntfy: ' + wa.ntfyTopicMasked) : '', wa.phoneMasked ? ('WA: ' + wa.phoneMasked) : ''].filter(Boolean).join(' · ');
         fb.innerText = ch + (wa.lastSentAt ? (' · Son: ' + wa.lastSentAt + ' (' + wa.lastStatus + ')') : (wa.sentCount ? (' · Gönderilen: ' + wa.sentCount) : ' · Hazır'));
       }
-      // Sunucu yeniden başladıysa ve Render Env tanımlı değilse tarayıcı kaydını 1 kez geri yükle
-      if (!wa.configured && !waAutoSynced) {
-        waAutoSynced = true;
-        try {
-          const raw = localStorage.getItem(LS_WA);
-          if (raw) {
-            const saved = JSON.parse(raw);
-            if (saved && (saved.ntfyTopic || (saved.phone && saved.apiKey))) {
-              fetch('/api/whatsapp-config', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(saved)
-              }).catch(function () {});
-            }
-          }
-        } catch (e) {}
-      }
     }
 
     async function saveWhatsAppConfig() {
@@ -6072,24 +6125,8 @@ function serveDashboardHtml() {
       if (phone) payload.phone = phone;
       if (apiKey) payload.apiKey = apiKey;
       try {
-        const res = await fetch('/api/whatsapp-config', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-        const data = await res.json();
+        const data = await adminPost('/api/whatsapp-config', payload);
         if (data && data.ok) {
-          try {
-            const prev = JSON.parse(localStorage.getItem(LS_WA) || '{}');
-            localStorage.setItem(LS_WA, JSON.stringify({
-              ntfyTopic: ntfyTopic || prev.ntfyTopic || '',
-              phone: phone || prev.phone || '',
-              apiKey: apiKey || prev.apiKey || '',
-              enabled: payload.enabled,
-              onClose,
-              onOpen
-            }));
-          } catch (e) {}
           if (fb) {
             fb.dataset.sticky = '1';
             fb.style.color = 'var(--green)';
@@ -6123,26 +6160,8 @@ function serveDashboardHtml() {
       if (phone) payload.phone = phone;
       if (apiKey) payload.apiKey = apiKey;
       try {
-        const res = await fetch('/api/whatsapp-test', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-        const data = await res.json();
+        const data = await adminPost('/api/whatsapp-test', payload);
         if (data && data.ok) {
-          if (ntfyTopic || phone || apiKey) {
-            try {
-              const prev = JSON.parse(localStorage.getItem(LS_WA) || '{}');
-              localStorage.setItem(LS_WA, JSON.stringify({
-                ntfyTopic: ntfyTopic || prev.ntfyTopic || '',
-                phone: phone || prev.phone || '',
-                apiKey: apiKey || prev.apiKey || '',
-                enabled: true,
-                onClose,
-                onOpen
-              }));
-            } catch (e) {}
-          }
           if (fb) { fb.style.color = 'var(--green)'; fb.innerText = '✅ ' + (data.detail || 'Test bildirimi telefonuna gönderildi!'); }
           if (data.whatsapp) syncWhatsAppUi(data.whatsapp);
         if (data.cloudVault) syncCloudVaultUi(data.cloudVault);
@@ -6183,12 +6202,12 @@ function renderHistoryRows(hist) {
     return `
       <tr>
         <td style="color:var(--muted);font-weight:700;">${idx+1}</td>
-        <td style="color:var(--muted);font-size:10px;">${h.time}</td>
-        <td style="font-weight:800;color:var(--text);font-family:'JetBrains Mono';">${h.symbol}</td>
-        <td><span class="${h.side === 'LONG' ? 'badge-side-long' : 'badge-side-short'}">${h.side}</span></td>
-        <td><span class="badge-signal ${sig.badgeClass}" title="${escapeHtml(sig.full)}">${sig.short}</span></td>
+        <td style="color:var(--muted);font-size:10px;">${escapeHtml(h.time)}</td>
+        <td style="font-weight:800;color:var(--text);font-family:'JetBrains Mono';">${escapeHtml(h.symbol)}</td>
+        <td><span class="${h.side === 'LONG' ? 'badge-side-long' : 'badge-side-short'}">${escapeHtml(h.side)}</span></td>
+        <td><span class="badge-signal ${sig.badgeClass}" title="${escapeHtml(sig.full)}">${escapeHtml(sig.short)}</span></td>
         <td style="color:var(--muted);font-size:10px;">${fmtDuration(h.durationMin)}</td>
-        <td><span class="badge-exit ${exit.badgeClass}" title="${escapeHtml(exit.full)}">${exit.short}</span></td>
+        <td><span class="badge-exit ${exit.badgeClass}" title="${escapeHtml(exit.full)}">${escapeHtml(exit.short)}</span></td>
         <td style="color:var(--green);font-weight:800;">+${(h.mfe || 0).toFixed(2)}%</td>
         <td style="color:${isWin ? 'var(--green)' : 'var(--red)'};font-weight:800;">${isWin ? '+' : ''}$${(h.pnl || 0).toFixed(2)}</td>
         <td style="color:${isWin ? 'var(--green)' : 'var(--red)'};font-weight:800;">${isWin ? '+' : ''}%${(h.roi || 0).toFixed(1)}</td>
@@ -6212,19 +6231,19 @@ function renderHistoryCards(hist) {
       <div class="hist-card-mobile ${isWin ? 'hist-win' : 'hist-loss'}">
         <div class="hist-card-top">
           <div style="display:flex;align-items:center;gap:5px;">
-            <span class="hist-card-sym">${h.symbol}</span>
-            <span class="${isLong ? 'badge-side-long' : 'badge-side-short'}">${h.side}</span>
-            <span class="hist-card-time">${h.time}</span>
+            <span class="hist-card-sym">${escapeHtml(h.symbol)}</span>
+            <span class="${isLong ? 'badge-side-long' : 'badge-side-short'}">${escapeHtml(h.side)}</span>
+            <span class="hist-card-time">${escapeHtml(h.time)}</span>
           </div>
           <span class="${isWin ? 'badge-pnl-pos' : 'badge-pnl-neg'}" style="font-weight:900;font-size:12px;">
             ${isWin ? '+' : ''}$${(h.pnl || 0).toFixed(2)} (${isWin ? '+' : ''}%${(h.roi || 0).toFixed(1)})
           </span>
         </div>
         <div class="hist-card-mid">
-          <span class="badge-exit ${exit.badgeClass}" title="${escapeHtml(exit.full)}">${exit.short}</span>
+          <span class="badge-exit ${exit.badgeClass}" title="${escapeHtml(exit.full)}">${escapeHtml(exit.short)}</span>
         </div>
         <div class="hist-card-bot">
-          <span class="badge-signal ${sig.badgeClass}" title="${escapeHtml(sig.full)}">${sig.short}</span>
+          <span class="badge-signal ${sig.badgeClass}" title="${escapeHtml(sig.full)}">${escapeHtml(sig.short)}</span>
           <span style="color:var(--muted);font-size:9.5px;">MFE: <b style="color:var(--green)">+${(h.mfe || 0).toFixed(2)}%</b> • ${fmtDuration(h.durationMin)}</span>
         </div>
       </div>
@@ -6275,20 +6294,48 @@ const pingStats = {
   lastSource: null
 };
 
+// 🔑 Kaydı veya ayarı değiştiren işlemler yalnızca POST ile ve şifreyle çalışır. Şifre Render'da ADMIN_PASSWORD olarak durur;
+// tanımlı değilse bu işlemler kapalıdır. Başlıkta Türkçe harf taşınamadığı için şifre encodeURIComponent ile gönderilir.
+const ADMIN_PASSWORD = String(process.env.ADMIN_PASSWORD || '').trim();
+const ADMIN_PATHS = new Set(['/api/reset-balance', '/api/import-backup', '/api/cloud-backup-now', '/api/whatsapp-config', '/api/whatsapp-test']);
+function adminDenied(req) {
+  if (req.method !== 'POST') return { status: 405, error: 'Bu işlem yalnızca sayfadaki düğmeyle yapılır.' };
+  if (!ADMIN_PASSWORD) return { status: 403, error: "Bu işlem kapalı: Render'da Environment bölümüne ADMIN_PASSWORD ekleyin." };
+  const hash = (s) => crypto.createHash('sha256').update(String(s)).digest();
+  const ok = crypto.timingSafeEqual(hash(req.headers['x-admin-password'] || ''), hash(encodeURIComponent(ADMIN_PASSWORD)));
+  return ok ? null : { status: 401, error: 'Şifre yanlış.' };
+}
+
+/** Yüklenecek yedekteki kayıtlar sayfanın beklediği türde mi? Sorun varsa açıklaması, yoksa null. */
+function badHistoryRecord(list) {
+  const text = (v) => v === undefined || v === null || typeof v === 'string';
+  const number = (v) => v === undefined || v === null || Number.isFinite(v);
+  const i = list.findIndex((h) => !(h && typeof h === 'object' && typeof h.symbol === 'string' && /^[\p{L}\p{N}_-]{2,30}$/u.test(h.symbol)
+    && (h.side === 'LONG' || h.side === 'SHORT')
+    && ['time', 'dateFullStr', 'entryTimeStr', 'exitReason', 'radarTag', 'signal', 'strategy'].every((k) => text(h[k]))
+    && ['id', 'pnl', 'roi', 'mfe', 'mae', 'entryPrice', 'exitPrice', 'durationMin', 'closeTimeMs', 'entryTimeMs'].every((k) => number(h[k]))));
+  return i < 0 ? null : `Yedekteki ${i + 1}. işlem kaydı bozuk`;
+}
+
 // 5. HTTP SUNUCUSU
 const server = http.createServer(async (req, res) => {
   try {
   const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
   const pathname = parsedUrl.pathname;
 
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
     res.end();
     return;
+  }
+
+  if (ADMIN_PATHS.has(pathname) && !(req.method === 'GET' && pathname === '/api/whatsapp-config')) {
+    const denied = adminDenied(req);
+    if (denied) {
+      res.writeHead(denied.status, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: denied.error }));
+      return;
+    }
   }
 
   if (pathname === '/api/test-fetch') {
@@ -6408,6 +6455,7 @@ const server = http.createServer(async (req, res) => {
       stats: getStats(dailySummaryNow),
       engine: mainEngine.getStatus(),
       history: history.slice(0, 50),
+      historyCount: history.length,
       logs: logs.slice(0, 50),
       radar: radarList.slice(0, 30),
       resetEpoch: resetEpoch,
@@ -6460,10 +6508,14 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/import-backup' && req.method === 'POST') {
     try {
       const body = await parseJsonBody(req);
-      if (body && Array.isArray(body.history)) {
+      const problem = body && Array.isArray(body.history) ? badHistoryRecord(body.history) : "Geçersiz yedek formatı";
+      if (!problem) {
+        cloudVaultState.restorePending = false; // yüklenen dosya, okunamayan bulut yedeğinin yerine geçer
         history = body.history;
         dailyArchive = (body.dailyArchive && typeof body.dailyArchive === 'object') ? body.dailyArchive : {};
         activePositions = []; // eski motorun açık işlemleri yeni motora taşınmaz
+        keepRetired(body);
+        if (Number(body.initialBalance) > 0) CONFIG.initialBalance = Number(body.initialBalance);
         if (body.balance && !isNaN(body.balance)) {
           balance = parseFloat(body.balance);
         } else {
@@ -6485,7 +6537,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: "Geçersiz yedek formatı" }));
+      res.end(JSON.stringify({ ok: false, error: problem }));
       return;
     } catch (err) {
       res.writeHead(500, { 'Content-Type': 'application/json' });
@@ -6509,6 +6561,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (pathname === '/api/reset-balance') {
+    cloudVaultState.restorePending = false;
     resetEpoch = Date.now();
     const amt = parseFloat(parsedUrl.searchParams.get('amount'));
     balance = (!isNaN(amt) && amt > 0) ? amt : (CONFIG.initialBalance || 100.0);
@@ -6605,7 +6658,7 @@ const server = http.createServer(async (req, res) => {
       if (hasNtfy) {
         const rNtfy = await sendNtfyNotification({
           title: '🔔 MARSCOIN BOT — Mobil Bildirim Aktif!',
-          message: `💰 Güncel Kasa: ${st.equity} (${st.totalTrades} işlem · %${st.winRate} WR)\n📊 Açık Pozisyon: ${st.activeCount}\n🏁 İşlem sonuçlandığında anında bildirim alacaksın.`,
+          message: `💰 Güncel Kasa: $${st.equity} (${st.totalTrades} işlem · %${st.winRate} WR)\n📊 Açık Pozisyon: ${st.activeCount}\n🏁 İşlem sonuçlandığında anında bildirim alacaksın.`,
           priority: 4,
           tags: ['bell', 'rocket']
         });
@@ -6614,7 +6667,7 @@ const server = http.createServer(async (req, res) => {
       if (hasWa) {
         const testMsg = [
           '🤖 MARSCOIN BOT — WhatsApp Testi Başarılı!',
-          `💰 Güncel Kasa: ${st.equity} (${st.totalTrades} işlem · %${st.winRate} WR)`,
+          `💰 Güncel Kasa: $${st.equity} (${st.totalTrades} işlem · %${st.winRate} WR)`,
           `📊 Açık Pozisyon: ${st.activeCount}`,
           '🔔 İşlem sonuçlandığında özet mesajı anında buraya gelecek.'
         ].join('\n');
@@ -6722,12 +6775,13 @@ const server = http.createServer(async (req, res) => {
 (async () => {
   initStorage();
   await restoreFromCloudVault();
+  keepRestoring();
   server.listen(PORT, () => {
     addLog(`🌐 Web Sunucusu hazır: http://localhost:${PORT}`);
     addLog(`🚀 Moonshot 7/24 Bulut Test Laboratuvarı Başlatıldı! (Bakiye: $${balance.toFixed(2)} | 8 long + 8 short + trend)`);
     updateRadar();
     setInterval(updateRadar, CONFIG.radarIntervalMs);
-    const tickMain = () => mainEngine.tick().catch(e => addLog(`8+8 motoru hatası: ${e.message}`, 'WARN'));
+    const tickMain = () => cloudVaultState.restorePending ? null : mainEngine.tick().catch(e => addLog(`8+8 motoru hatası: ${e.message}`, 'WARN'));
     setTimeout(tickMain, 30000);
     setInterval(tickMain, 30000);
     // ☁️ 10 Dakikalık Bulut Yedek Güvenlik Senkronu

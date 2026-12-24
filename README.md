@@ -65,6 +65,7 @@ En stabil ve popüler ücretsiz yöntem: **GitHub + Render.com + cron-job.org** 
 5. En alttaki **Create Web Service** butonuna tıklayın!
 6. 1-2 dakika içinde size özel bir adres oluşturulacak (Örn: `https://moonshot-cloud-bot.onrender.com`).
    Artık cep telefonunuzdan bile bu adrese girip test motorunu canlı izleyebilirsiniz!
+7. Render'da **Environment** bölümüne `ADMIN_PASSWORD` adıyla uzun bir şifre ekleyin. Sıfırlama, yedek yükleme, elle yedek alma ve bildirim ayarları bu şifreyi ister; şifre eklenmemişse bu işlemler kapalıdır.
 
 ---
 

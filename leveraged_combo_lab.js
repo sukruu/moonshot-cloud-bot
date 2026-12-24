@@ -51,6 +51,7 @@ const CFG = Object.freeze({
 });
 const LEG = CFG.leverage / 2;
 
+const SYMBOL = /^[\p{L}\p{N}_-]{2,30}$/u; // coin adı; bazıları Latin harfli değil
 const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
 const round = (v, d) => Number(num(v).toFixed(d));
 const dayStart = (ms) => Math.floor(ms / DAY) * DAY;
@@ -116,7 +117,7 @@ function pickBasket(coins, prev, end, cfg = CFG) {
 }
 
 function createLeveragedComboLab(deps) {
-  const { dataDir, fetchBinance, isExcludedSymbol, onStateChanged, onTradeClosed, onDecision, addMainLog } = deps;
+  const { dataDir, fetchBinance, isExcludedSymbol, onStateChanged, onTradeClosed, onDecision, onLiquidated, addMainLog } = deps;
   const cfg = Object.freeze({ ...CFG, ...deps.config }); // initialBalance 0 ise motor start(kasa) çağrılana kadar bekler
   const title = deps.title || '🔥 [KOMBİ 2x]';
   const clock = deps.now || (() => Date.now());
@@ -126,6 +127,7 @@ function createLeveragedComboLab(deps) {
 
   let state = freshState(cfg.initialBalance);
   let busy = false;
+  let epoch = 0; // durum her değiştirildiğinde (sıfırlama, yedek yükleme) artar; süren karar eskisini yenisine yazamaz
 
   function freshState(startBalance) {
     const sleeve = () => ({ key: null, attempts: 0, nextAttemptAt: 0, error: null, cash: 0 });
@@ -169,8 +171,11 @@ function createLeveragedComboLab(deps) {
     if (typeof onStateChanged === 'function') { try { onStateChanged(); } catch (e) {} }
   }
 
+  const isValidPosition = (p) => Boolean(p && NAMES[p.sleeve] && SYMBOL.test(p.symbol) && p.entryPrice > 0 && p.currentPrice > 0
+    && ['qty', 'entryPrice', 'currentPrice', 'openedAt', 'fundedThrough', 'costUsd', 'fundingUsd', 'realizedUsd'].every((k) => Number.isFinite(p[k])));
+
   function isValidState(s) {
-    return Boolean(s && typeof s === 'object' && s.version === 'LC_V1' && Array.isArray(s.positions) && Number.isFinite(s.cash) && s.sleeves && s.sleeves.TREND && s.sleeves.SEPET);
+    return Boolean(s && typeof s === 'object' && s.version === 'LC_V1' && Array.isArray(s.positions) && s.positions.every(isValidPosition) && Number.isFinite(s.cash) && s.sleeves && s.sleeves.TREND && s.sleeves.SEPET);
   }
 
   function init() {
@@ -184,6 +189,7 @@ function createLeveragedComboLab(deps) {
 
   /** Motoru verilen kasayla baştan başlatır; açık pozisyon ve kayıtları siler */
   function start(balance) {
+    epoch++;
     state = freshState(num(balance));
     persist();
   }
@@ -192,6 +198,7 @@ function createLeveragedComboLab(deps) {
 
   function importState(incoming) {
     if (!isValidState(incoming)) return false;
+    epoch++;
     state = { ...freshState(cfg.initialBalance), ...incoming };
     try { fs.writeFileSync(STATE_FILE, JSON.stringify(state), 'utf8'); } catch (e) {}
     return true;
@@ -247,12 +254,15 @@ function createLeveragedComboLab(deps) {
       p = { sleeve, symbol: sym, qty: 0, entryPrice: price, currentPrice: price, openedAt: now, fundedThrough: now, costUsd: 0, fundingUsd: 0, realizedUsd: 0, mfe: 0, mae: 0 };
       state.positions.push(p);
     }
+    const peak = () => { p.peakNotional = Math.max(p.peakNotional || 0, Math.abs(p.qty) * p.entryPrice); }; // ROI için: pozisyonun en büyük hâli
+    peak();
     p.currentPrice = price;
     const dq = targetNotional / price - p.qty;
     const cost = charge(p, dq * price);
     if (dq * Math.sign(targetNotional) > 0) p.entryPrice = (p.entryPrice * p.qty + price * dq) / (p.qty + dq);
     else { const g = -dq * (price - p.entryPrice); p.realizedUsd += g; book(p, g); }
     p.qty += dq;
+    peak();
     Object.assign(p, meta);
     return cost;
   }
@@ -267,13 +277,14 @@ function createLeveragedComboLab(deps) {
     if (prices.has('BTCUSDT')) state.btcPrice = prices.get('BTCUSDT');
     markEquity();
     if (!state.positions.length || state.equity > cfg.liquidationBuffer * grossOf(state.positions)) return;
-    const now = clock();
+    const now = clock(), closed = state.positions.length;
     for (const p of [...state.positions]) closePosition(p, 'Likidasyon', now);
     state.cash = Math.max(0, state.cash);
     state.liquidatedAt = now;
     markEquity();
     log(`Kasa pozisyonları taşıyamadı, hepsi kapatıldı. Kalan: $${state.equity.toFixed(2)}`, 'RISK');
     persist();
+    if (typeof onLiquidated === 'function') onLiquidated({ equity: state.equity, closed });
   }
 
   // ---- Veri ----
@@ -326,11 +337,13 @@ function createLeveragedComboLab(deps) {
 
   /** Gerçekleşmiş funding ödemelerini işler; kaçanları da yakalar. LONG öder, SHORT alır (oran artıysa). */
   async function settleFunding() {
+    const mineEpoch = epoch;
     const { missing } = await fetchMany([...new Set(state.positions.map((p) => p.symbol))], async (sym) => {
       const mine = state.positions.filter((p) => p.symbol === sym);
       for (let page = 0; page < 10; page++) {
         const start = Math.min(...mine.map((p) => p.fundedThrough)) + 1;
         const rows = await fetchBinance(`/fapi/v1/fundingRate?symbol=${sym}&startTime=${start}&limit=100`);
+        if (epoch !== mineEpoch) return true; // kasa bu arada değişti: eski pozisyonların ödemesi yenisine yazılmaz
         if (!Array.isArray(rows)) return null;
         for (const r of rows) {
           const t = num(r.fundingTime);
@@ -346,6 +359,7 @@ function createLeveragedComboLab(deps) {
       }
       return true;
     });
+    if (epoch !== mineEpoch) return false;
     state.fundingMissing = missing.length > 0;
     markEquity();
     return !state.fundingMissing;
@@ -354,8 +368,10 @@ function createLeveragedComboLab(deps) {
   // ---- Kararlar ----
   /** İki parçanın ortak yolu: veri tamamsa hedefleri uygular, eksikse hiçbir pozisyona dokunmaz. */
   async function decide(sleeve, key, plan) {
-    const sl = state.sleeves[sleeve];
+    const sl = state.sleeves[sleeve], mineEpoch = epoch;
+    const replaced = () => epoch !== mineEpoch; // karar sürerken kasa sıfırlandı ya da yedek yüklendi: kararı bırak
     const fail = (msg) => {
+      if (replaced()) return;
       sl.attempts++; sl.nextAttemptAt = clock() + 5 * 60000; sl.error = msg;
       log(`${NAMES[sleeve]}: ${msg} — 5 dk sonra tekrar denenecek (${sl.attempts}. deneme)`, sl.attempts === 1 ? 'WARN' : 'INFO');
     };
@@ -367,7 +383,9 @@ function createLeveragedComboLab(deps) {
       if (p.error) return fail(p.error);
       const prices = await fetchPrices();
       if (!prices) return fail('Fiyat listesi alınamadı');
-      if (!(await settleFunding()) && !lenient) { persist(); return fail('Funding kayıtları eksik'); }
+      const funded = await settleFunding();
+      if (replaced()) return;
+      if (!funded && !lenient) { persist(); return fail('Funding kayıtları eksik'); }
 
       // ---- Buradan sonrası eşzamanlı (await yok): karar ya tamamen uygulanır ya hiç ----
       const now = clock();
@@ -487,9 +505,8 @@ function createLeveragedComboLab(deps) {
       if (prices) applyPrices(prices);
       if (state.positions.length && clock() >= state.nextFundingCheckAt) {
         state.nextFundingCheckAt = clock() + 30 * 60000;
-        const before = state.totalFundingUsd;
         await settleFunding();
-        if (state.totalFundingUsd !== before) persist();
+        persist(); // funding'in yanında MFE/MAE ve zirve de yeniden başlatmada kaybolmasın
       }
     } catch (e) {
       log(`Beklenmeyen hata: ${e && e.message ? e.message : e}`, 'WARN');
