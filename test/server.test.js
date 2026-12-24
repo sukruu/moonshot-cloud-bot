@@ -1,6 +1,11 @@
 const test = require('node:test');
 const assert = require('node:assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const { runServer, wait } = require('./run_server');
+const { market } = require('./fake_market');
+const { createMainEngine } = require('../main_engine');
 
 const PASSWORD = 'deneme şifresi 1', env = { ADMIN_PASSWORD: PASSWORD };
 const trade = (id, x = {}) => ({ id, time: '10:00:00', dateFullStr: '20.12.2026 10:00:00', symbol: 'AAAUSDT', side: 'LONG', entryPrice: 1, exitPrice: 1.1, durationMin: 60, mfe: 1, mae: 1, pnl: 10.79, roi: 5, exitReason: 'Sıralamadan çıktı', radarTag: '[Sepet 8+8 LONG | 14g +%5.0]', ...x });
@@ -103,4 +108,16 @@ test('dosyadan yüklenen yedek, kaldırılan kasaların kayıtlarını ve başla
   assert.equal((await s.post('/api/import-backup', backup({ initialBalance: 200, balance: 210, trendLab: old }), PASSWORD)).status, 200);
   const b = await (await fetch(s.url + '/api/backup-json')).json();
   assert.deepEqual(b.trendLab, old); assert.equal(b.initialBalance, 200); assert.equal(b.stats.equityPnl, '10.00');
+});
+
+test('kâr al satışı geçmişe yazılır, telefona bildirilir ve sayfada kural olarak yazar', async (t) => {
+  const m = market({ btcUp: false }); let kasa = 100;
+  const E = createMainEngine({ dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'kar-')), fetchBinance: m.fetch(() => Date.now()), pause: async () => {}, host: { getBalance: () => kasa, setBalance: (v) => { kasa = v; }, closeLegacyPositions: async () => true, addTrade() {}, onDecision() {}, save() {} } });
+  await E.tick();
+  const state = E.exportState(), p = state.positions.find((x) => x.sleeve === 'SEPET' && x.qty > 0); p.entryPrice /= 2; p.firstPrice = p.entryPrice; p.qty *= 2; // %100 kârda
+  const s = await runServer(t, { gist: backup({ mainEngine: state }), env }), x = await s.until((y) => y.history.some((h) => h.exitReason === 'Kâr al +%60'), 'kâr al satışı');
+  const h = x.history[0]; assert.equal(h.symbol, p.symbol); assert.ok(h.pnl > 0); assert.equal(x.engine.positions.length, 15);
+  await wait(300);
+  const msg = s.sent().filter((l) => l.includes(p.symbol)); assert.equal(msg.length, 1); assert.match(msg[0], /Kâr al \+%60/);
+  const html = await (await fetch(s.url + '/')).text(); assert.match(html, /🎯 Kâr al %60/, 'geçmiş tablosu'); assert.match(html, /<b>Kâr al<\/b>/, 'kurallar');
 });

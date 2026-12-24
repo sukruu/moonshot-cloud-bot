@@ -146,7 +146,7 @@ test('motor pozisyonun ulaştığı en büyük tutarı saklar', async () => {
   const m = market({ btcUp: false }), { E, t } = setup(m, T_BASKET); await E.tick();
   const pos = () => E.exportState().positions.find((p) => p.symbol === 'UP0USDT'), first = pos().peakNotional;
   near(first, Math.abs(pos().qty) * pos().entryPrice, 1e-9);
-  m.jump = { UP0USDT: 1.6 }; t.now = T_BASKET + DAY; await E.tick(); // yükseldi: payı korumak için küçültülür
+  m.jump = { UP0USDT: 1.5 }; t.now = T_BASKET + DAY; await E.tick(); // yükseldi: payı korumak için küçültülür
   assert.ok(Math.abs(pos().qty) * pos().entryPrice < first * 0.9); near(pos().peakNotional, first, 1e-9);
 });
 
@@ -177,4 +177,86 @@ test('kasa boşsa motor başlamaz ve nedenini söyler', async () => {
     host.balance = 100; E.reset(100); await E.tick();
     assert.equal(E.getStatus().lastError, null); assert.equal(E.getStatus().positions.length, 16);
   }
+});
+
+const openOf = (E, s) => E.getStatus().positions.find((p) => p.symbol === s);
+
+test('kâr al: %60 kâra ulaşan sepet coini karar saati beklenmeden satılır, diğerlerine dokunulmaz', async () => {
+  const m = market({ btcUp: false }), { E, host, t } = setup(m, T_BASKET), news = []; host.onTakeProfit = (x) => news.push(x); await E.tick();
+  m.jump = { UP0USDT: 1.55, DN0USDT: 0.45 }; t.now += 3600000; await E.tick();
+  assert.equal(host.trades.length, 0, '%55 kârda satılmaz');
+  m.jump = { UP0USDT: 1.65, DN0USDT: 0.35 }; t.now += 30000; const saves = host.saves; await E.tick();
+  assert.deepEqual(host.trades.map((x) => [x.symbol, x.side, x.exitReason]).sort(), [['DN0USDT', 'SHORT', 'Kâr al +%60'], ['UP0USDT', 'LONG', 'Kâr al +%60']]);
+  assert.ok(host.trades.every((x) => x.pnl > 0)); assert.equal(E.getStatus().positions.length, 14); assert.ok(host.saves > saves, 'satış hemen kaydedilir');
+  near(host.balance, 132.38 + host.trades.reduce((a, x) => a + x.pnl, 0), 1e-9, 'kasa'); near(E.getStatus().equity, host.balance + E.getStatus().openPnl, 1e-9);
+  assert.deepEqual(news.map((x) => x.symbol).sort(), ['DN0USDT', 'UP0USDT']); assert.equal(news[0].exitReason, 'Kâr al +%60');
+  t.now += 30000; await E.tick(); assert.equal(host.trades.length, 2, 'ikinci kez satılmaz');
+});
+
+test('kâr al: satılan coin 7 gün alınmaz (yeniden başlatmada da), yerine başkası girer, sonra yeniden alınabilir', async () => {
+  const m = market({ btcUp: false }), { E, host, t, make } = setup(m, T_BASKET); await E.tick();
+  m.jump = { UP0USDT: 1.65 }; t.now += 3600000; await E.tick(); assert.equal(host.trades.length, 1);
+  const again = make(); again.init();
+  for (let d = 1; d <= 7; d++) { t.now = T_BASKET + d * DAY; await again.tick(); assert.equal(openOf(again, 'UP0USDT'), undefined, `${d}. gün`); assert.equal(again.getStatus().positions.length, 16); }
+  m.premium = Object.fromEntries(again.getStatus().positions.filter((p) => p.side === 'LONG').slice(0, 1).map((p) => [p.symbol, 0.01])); // bir yer boşalsın
+  t.now = T_BASKET + 8 * DAY; await again.tick(); assert.ok(openOf(again, 'UP0USDT'), '8. gün yeniden alınır');
+});
+
+test('kâr al: karar anında %60 görülürse satılır ve aynı kararda geri alınmaz', async () => {
+  const m = market({ btcUp: false }), { E, host, t } = setup(m, T_BASKET); await E.tick();
+  m.jump = { UP0USDT: 1.65 }; t.now = T_BASKET + DAY; await E.tick();
+  assert.equal(host.trades.filter((x) => x.exitReason === 'Kâr al +%60').length, 1);
+  assert.equal(openOf(E, 'UP0USDT'), undefined); assert.equal(E.getStatus().positions.length, 16);
+});
+
+test('kâr al: trend pozisyonlarına uygulanmaz', async () => {
+  const m = market(), { E, host, t } = setup(m, T_TREND); await E.tick();
+  const trend = () => E.exportState().positions.filter((p) => p.sleeve === 'TREND').map((p) => p.symbol), held = trend(); assert.ok(held.length > 3);
+  for (const s of held) m.jump[s] = 1.8;
+  t.now += 3600000; await E.tick();
+  assert.deepEqual(host.trades.filter((x) => x.strategy === 'TREND30'), []); assert.deepEqual(trend(), held);
+});
+
+test('kâr al kaydı bozuk yedek yüklenmez; kaydı olmayan eski yedek yüklenir', async () => {
+  const m = market({ btcUp: false }), { E } = setup(m, T_BASKET); await E.tick();
+  const s = JSON.parse(JSON.stringify(E.exportState()));
+  for (const cooldown of [null, 5, [], { UP0USDT: 'x' }]) assert.equal(E.importState({ ...s, cooldown }), false, JSON.stringify(cooldown));
+  const { cooldown, ...old } = s; assert.deepEqual(cooldown, {}); assert.equal(E.importState(old), true); assert.deepEqual(E.exportState().cooldown, {});
+});
+
+test('kâr al ilk alış fiyatına bakar; günlük eklemelerle düşen ortalamaya göre erken satmaz', async () => {
+  const m = market({ btcUp: false }), { E, host, t } = setup(m, T_BASKET); await E.tick();
+  const first = openOf(E, 'UP0USDT').entryPrice; near(openOf(E, 'UP0USDT').targetPrice, first * 1.6, 1e-9);
+  m.jump = { UP0USDT: 0.5 }; t.now = T_BASKET + DAY; await E.tick(); // yarıya düştü: pay sabit kalsın diye ekleme yapılır
+  const p = openOf(E, 'UP0USDT'); assert.ok(p.entryPrice < first * 0.85, 'ortalama düştü'); near(p.targetPrice, first * 1.6, 1e-9);
+  m.jump = { UP0USDT: 1.3 }; t.now += 3600000; await E.tick();
+  assert.ok(openOf(E, 'UP0USDT').movePct > 60, 'ortalamaya göre %60 üstü'); assert.equal(host.trades.filter((x) => x.symbol === 'UP0USDT').length, 0);
+  m.jump = { UP0USDT: 1.65 }; t.now += 30000; await E.tick();
+  assert.equal(host.trades.find((x) => x.symbol === 'UP0USDT').exitReason, 'Kâr al +%60');
+});
+
+test('hedef fiyat: short için ilk fiyatın %60 altı, trendde yok; ilk fiyatı olmayan eski kayıt girişe bakar', async () => {
+  const m = market(), { E, t } = setup(m, T_TREND); await E.tick();
+  const ps = E.getStatus().positions, s = ps.find((p) => p.symbol === 'DN0USDT'); near(s.targetPrice, s.entryPrice * 0.4, 1e-9);
+  assert.ok(ps.filter((p) => p.sleeve === 'Trend').every((p) => p.targetPrice === null));
+  const old = JSON.parse(JSON.stringify(E.exportState())); for (const p of old.positions) delete p.firstPrice;
+  assert.equal(E.importState(old), true); near(openOf(E, 'DN0USDT').targetPrice, s.entryPrice * 0.4, 1e-9);
+  old.positions[0].firstPrice = 'x'; assert.equal(E.importState(old), false);
+  const st = E.getStatus(); assert.equal(new Date(st.nextBasketAt).toISOString().slice(11, 16), '16:01'); assert.ok(st.nextTrendAt > t.now && st.nextBasketAt > t.now);
+});
+
+test('eski sürümde açılmış pozisyonun hedefi, günlük ayarlamadan sonra da ilk girişine göre kalır', async () => {
+  const m = market({ btcUp: false }), { E, t } = setup(m, T_BASKET); await E.tick();
+  const old = JSON.parse(JSON.stringify(E.exportState())); for (const p of old.positions) delete p.firstPrice;
+  E.importState(old); const first = openOf(E, 'UP0USDT').entryPrice;
+  m.jump = { UP0USDT: 0.5 }; t.now = T_BASKET + DAY; await E.tick();
+  assert.ok(openOf(E, 'UP0USDT').entryPrice < first * 0.85); near(openOf(E, 'UP0USDT').targetPrice, first * 1.6, 1e-9);
+});
+
+test('kâr al satışından önce birikmiş funding işleme yazılır', async () => {
+  const m = market({ btcUp: false }), { E, host, t } = setup(m, T_BASKET); await E.tick();
+  m.funding.push({ symbol: 'UP0USDT', fundingTime: T_BASKET + 300000, fundingRate: 0.01, markPrice: 0 });
+  m.jump = { UP0USDT: 1.65 }; t.now += 600000; await E.tick(); // 30 dakikalık funding kontrolünden önce
+  const x = host.trades.find((y) => y.symbol === 'UP0USDT'); assert.equal(x.exitReason, 'Kâr al +%60');
+  assert.ok(E.getStatus().fundingUsd < -0.05, 'long öder'); near(host.balance, 132.38 + x.pnl, 1e-9);
 });

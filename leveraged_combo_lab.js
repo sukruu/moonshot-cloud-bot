@@ -9,6 +9,7 @@
  *    üstündeyse son 30 günde yükselen büyük coinler LONG, değilse nakit. En çok kasanın 1 katı.
  *  SEPET (16:00 UTC / 19:00 TR): 14 günlük 4s Sharpe momentumuna göre en güçlü 15 coin LONG, en zayıf
  *    15 coin SHORT; oynaklığa ters ağırlık. Toplam kasanın 1 katı. STOP YOK.
+ *    takeProfit verilirse o kâra ulaşan sepet coini hemen satılır ve cooldownDays gün alınmaz (varsayılan: kapalı).
  *
  *  "2x" = toplam pozisyon hedefi en fazla kasanın 2 katı (borsadaki teminat ayarı değil). Trend %25 bandıyla
  *    ayarlandığı için fiyat oynadıkça 2.1–2.3x görülebilir.
@@ -45,6 +46,8 @@ const CFG = Object.freeze({
   minVolUsd: 1e7,
   minPrice: 0.02,
   fundingGuard: 0.0008,
+  takeProfit: 0,           // 0.6 = %60 kârda sat; 0 = kapalı
+  cooldownDays: 7,         // Kâr alınan coine bu kadar gün girilmez
   majors: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT'],
   liquidationBuffer: 0.05, // Kasa, toplam pozisyonun %5'ine inerse borsa pozisyonları kapatırdı
   maxAttempts: 6
@@ -84,9 +87,10 @@ function scoreCoin(bars, end) {
 
 /**
  * Sepet seçimi. coins: [{ sym, bars, price, funding }], prev: Map(sym -> +1/-1) eldeki sepet.
+ * blocked: şu an alınmayacak coinler (sıralamada yerleri durur).
  * Dönen w, sepetin 1 kat büyüklüğü içindeki paydır (her taraf toplam 0.5). Yeterli coin yoksa null.
  */
-function pickBasket(coins, prev, end, cfg = CFG) {
+function pickBasket(coins, prev, end, cfg = CFG, blocked = new Set()) {
   const scored = [];
   for (const x of coins) {
     if (!(x.price >= cfg.minPrice) || cfg.majors.includes(x.sym)) continue;
@@ -99,7 +103,7 @@ function pickBasket(coins, prev, end, cfg = CFG) {
   if (ranked.length < cfg.minScored) return null;
 
   const pick = (list, side, taken) => {
-    const ok = (x) => !taken.has(x.sym) && side * x.funding < cfg.fundingGuard;
+    const ok = (x) => !taken.has(x.sym) && !blocked.has(x.sym) && side * x.funding < cfg.fundingGuard;
     const out = list.filter((x, i) => i < cfg.bufferRank && prev.get(x.sym) === side && ok(x)).slice(0, cfg.kTop);
     for (const x of list) {
       if (out.length >= cfg.kTop) break;
@@ -117,7 +121,7 @@ function pickBasket(coins, prev, end, cfg = CFG) {
 }
 
 function createLeveragedComboLab(deps) {
-  const { dataDir, fetchBinance, isExcludedSymbol, onStateChanged, onTradeClosed, onDecision, onLiquidated, addMainLog } = deps;
+  const { dataDir, fetchBinance, isExcludedSymbol, onStateChanged, onTradeClosed, onDecision, onLiquidated, onTakeProfit, addMainLog } = deps;
   const cfg = Object.freeze({ ...CFG, ...deps.config }); // initialBalance 0 ise motor start(kasa) çağrılana kadar bekler
   const title = deps.title || '🔥 [KOMBİ 2x]';
   const clock = deps.now || (() => Date.now());
@@ -153,6 +157,7 @@ function createLeveragedComboLab(deps) {
       fundingMissing: false,
       nextFundingCheckAt: 0,
       positions: [],                  // qty işaretli: + LONG, - SHORT
+      cooldown: {},                   // kâr alınan coin -> yeniden alınabileceği an (ms)
       closedTrades: [],
       decisions: [],
       snapshots: [],
@@ -171,11 +176,13 @@ function createLeveragedComboLab(deps) {
     if (typeof onStateChanged === 'function') { try { onStateChanged(); } catch (e) {} }
   }
 
-  const isValidPosition = (p) => Boolean(p && NAMES[p.sleeve] && SYMBOL.test(p.symbol) && p.entryPrice > 0 && p.currentPrice > 0
+  const isValidPosition = (p) => Boolean(p && NAMES[p.sleeve] && SYMBOL.test(p.symbol) && p.entryPrice > 0 && p.currentPrice > 0 && (p.firstPrice === undefined || p.firstPrice > 0)
     && ['qty', 'entryPrice', 'currentPrice', 'openedAt', 'fundedThrough', 'costUsd', 'fundingUsd', 'realizedUsd'].every((k) => Number.isFinite(p[k])));
 
+  const isValidCooldown = (c) => c === undefined || Boolean(c && typeof c === 'object' && !Array.isArray(c) && Object.values(c).every(Number.isFinite));
+
   function isValidState(s) {
-    return Boolean(s && typeof s === 'object' && s.version === 'LC_V1' && Array.isArray(s.positions) && s.positions.every(isValidPosition) && Number.isFinite(s.cash) && s.sleeves && s.sleeves.TREND && s.sleeves.SEPET);
+    return Boolean(s && typeof s === 'object' && s.version === 'LC_V1' && Array.isArray(s.positions) && s.positions.every(isValidPosition) && Number.isFinite(s.cash) && isValidCooldown(s.cooldown) && s.sleeves && s.sleeves.TREND && s.sleeves.SEPET);
   }
 
   function init() {
@@ -243,17 +250,19 @@ function createLeveragedComboLab(deps) {
       netUsd: round(net, 4), costUsd: round(p.costUsd, 4), fundingUsd: round(p.fundingUsd, 4)
     });
     if (state.closedTrades.length > 1000) state.closedTrades.length = 1000;
-    if (typeof onTradeClosed === 'function') onTradeClosed({ ...p, net, reason, closedAt: now, settledAfter: settled() });
-    return cost;
+    const done = { ...p, net, reason, closedAt: now, settledAfter: settled() };
+    if (typeof onTradeClosed === 'function') onTradeClosed(done);
+    return { cost, done };
   }
 
   /** targetNotional işaretlidir. Yön değişimi çağırandan önce closePosition ile yapılır. */
   function setPosition(sleeve, sym, targetNotional, price, meta, now) {
     let p = state.positions.find((x) => x.sleeve === sleeve && x.symbol === sym);
     if (!p) {
-      p = { sleeve, symbol: sym, qty: 0, entryPrice: price, currentPrice: price, openedAt: now, fundedThrough: now, costUsd: 0, fundingUsd: 0, realizedUsd: 0, mfe: 0, mae: 0 };
+      p = { sleeve, symbol: sym, qty: 0, firstPrice: price, entryPrice: price, currentPrice: price, openedAt: now, fundedThrough: now, costUsd: 0, fundingUsd: 0, realizedUsd: 0, mfe: 0, mae: 0 };
       state.positions.push(p);
     }
+    p.firstPrice = p.firstPrice || p.entryPrice; // bu alan eklenmeden açılmış pozisyonlar
     const peak = () => { p.peakNotional = Math.max(p.peakNotional || 0, Math.abs(p.qty) * p.entryPrice); }; // ROI için: pozisyonun en büyük hâli
     peak();
     p.currentPrice = price;
@@ -276,7 +285,7 @@ function createLeveragedComboLab(deps) {
     }
     if (prices.has('BTCUSDT')) state.btcPrice = prices.get('BTCUSDT');
     markEquity();
-    if (!state.positions.length || state.equity > cfg.liquidationBuffer * grossOf(state.positions)) return;
+    if (!state.positions.length || state.equity > cfg.liquidationBuffer * grossOf(state.positions)) return takeProfits();
     const now = clock(), closed = state.positions.length;
     for (const p of [...state.positions]) closePosition(p, 'Likidasyon', now);
     state.cash = Math.max(0, state.cash);
@@ -285,6 +294,26 @@ function createLeveragedComboLab(deps) {
     log(`Kasa pozisyonları taşıyamadı, hepsi kapatıldı. Kalan: $${state.equity.toFixed(2)}`, 'RISK');
     persist();
     if (typeof onLiquidated === 'function') onLiquidated({ equity: state.equity, closed });
+  }
+
+  /** Satış hedefi: ilk alış fiyatına göre (entryPrice günlük eklemelerle değişen ortalamadır). Hedefi olmayan için null. */
+  const targetOf = (p) => (cfg.takeProfit > 0 && p.sleeve === 'SEPET' ? (p.firstPrice || p.entryPrice) * (1 + Math.sign(p.qty) * cfg.takeProfit) : null);
+
+  const atTarget = (p, price) => targetOf(p) !== null && Math.sign(p.qty) * (price - targetOf(p)) >= 0;
+
+  /** Hedef kâra ulaşan sepet coinlerini satar; yerleri bir sonraki sepet kararında dolar */
+  function takeProfits() {
+    const now = clock(), hit = state.positions.filter((p) => atTarget(p, p.currentPrice));
+    if (!hit.length) return;
+    for (const [s, until] of Object.entries(state.cooldown)) if (until <= now) delete state.cooldown[s];
+    const done = hit.map((p) => {
+      state.cooldown[p.symbol] = now + cfg.cooldownDays * DAY;
+      return closePosition(p, `Kâr al +%${round(cfg.takeProfit * 100, 0)}`, now).done;
+    });
+    markEquity();
+    log(`Kâr alındı: ${done.map((p) => `${p.symbol} +$${p.net.toFixed(2)}`).join(', ')} · ${cfg.cooldownDays} gün alınmayacak · kasa $${state.equity.toFixed(2)}`, 'TRADE');
+    persist();
+    if (typeof onTakeProfit === 'function') done.forEach(onTakeProfit);
   }
 
   // ---- Veri ----
@@ -407,7 +436,7 @@ function createLeveragedComboLab(deps) {
       const t = want.get(x.symbol);
       if (t && t.side === Math.sign(x.qty)) continue;
       if (!t && p.keep && p.keep.has(x.symbol) && tradable.has(x.symbol)) continue; // verisi gelmeyen trend coini olduğu gibi kalsın
-      cost += closePosition(x, !tradable.has(x.symbol) ? 'İşleme kapandı' : t ? 'Yön değişti' : p.why(x.symbol), now);
+      cost += closePosition(x, !tradable.has(x.symbol) ? 'İşleme kapandı' : t ? 'Yön değişti' : p.why(x.symbol), now).cost;
       closed.push(x.symbol);
     }
     for (const t of want.values()) {
@@ -482,7 +511,7 @@ function createLeveragedComboLab(deps) {
       band: 0,
       why: () => 'Sıralamadan çıktı',
       targets: (prices) => {
-        const picked = pickBasket([...got].map(([sym, bars]) => ({ sym, bars, price: prices.get(sym) || 0, funding: rates.get(sym) || 0 })), prev, end, cfg);
+        const picked = pickBasket([...got].map(([sym, bars]) => ({ sym, bars, price: prices.get(sym) || 0, funding: rates.get(sym) || 0 })), prev, end, cfg, new Set(Object.keys(state.cooldown).filter((s) => state.cooldown[s] > clock())));
         return picked && picked.map((x) => ({ ...x, signalPct: x.ret14 }));
       }
     };
@@ -502,6 +531,8 @@ function createLeveragedComboLab(deps) {
 
       if (!state.positions.length && !state.btcStartPrice) return;
       const prices = await fetchPrices();
+      // Satılacak coin varsa birikmiş funding önce yazılır; kapandıktan sonra yazılamaz
+      if (prices && state.positions.some((p) => prices.has(p.symbol) && atTarget(p, prices.get(p.symbol)))) await settleFunding();
       if (prices) applyPrices(prices);
       if (state.positions.length && clock() >= state.nextFundingCheckAt) {
         state.nextFundingCheckAt = clock() + 30 * 60000;
@@ -519,14 +550,15 @@ function createLeveragedComboLab(deps) {
   function getPublicStatus() {
     const now = clock(), eq = state.equity, ps = state.positions;
     const legPnl = (k) => round(state.sleeves[k].cash + openPnl(ps.filter((p) => p.sleeve === k)), 2);
-    const next = (k, key, waitMs) => trDateTime(state.sleeves[k].key === key ? key + DAY + waitMs : Math.max(now, state.sleeves[k].nextAttemptAt));
+    const next = (k, key, waitMs) => (state.sleeves[k].key === key ? key + DAY + waitMs : Math.max(now, state.sleeves[k].nextAttemptAt));
+    const nextTrendAt = next('TREND', dayStart(now), 180000), nextBasketAt = next('SEPET', basketSlot(now), 60000);
     const errors = Object.keys(NAMES).filter((k) => state.sleeves[k].error).map((k) => `${NAMES[k]}: ${state.sleeves[k].error}`);
     if (state.fundingMissing) errors.push('Funding kayıtları alınamıyor; kasa henüz funding düşülmemiş hâliyle görünüyor');
     if (state.liquidatedAt) errors.unshift(`Kasa battı (${trDateTime(state.liquidatedAt)}); sistem durdu`);
     const long = grossOf(ps.filter((p) => p.qty > 0)), short = grossOf(ps.filter((p) => p.qty < 0)), ratio = (v) => (eq > 0 ? round(v / eq, 2) : 0);
     return {
       ok: true, config: cfg, startedStr: trDateTime(state.startedAt), daysRunning: Math.floor((now - state.startedAt) / DAY),
-      nextTrendStr: next('TREND', dayStart(now), 180000), nextBasketStr: next('SEPET', basketSlot(now), 60000),
+      nextTrendAt, nextBasketAt, nextTrendStr: trDateTime(nextTrendAt), nextBasketStr: trDateTime(nextBasketAt),
       lastError: errors.length ? errors.join(' · ') : null, btc: state.btc, universe: state.universe,
       stats: {
         equity: round(eq, 2), pnlUsd: round(eq - state.startBalance, 2), roiPct: round((eq / state.startBalance - 1) * 100, 2),
@@ -548,7 +580,7 @@ function createLeveragedComboLab(deps) {
   }
 
   /** Yuvarlanmamış hesap: ana kasa ve pozisyon tablosu için */
-  const account = () => ({ started: state.startBalance > 0, liquidated: Boolean(state.liquidatedAt), settled: settled(), equity: state.equity, positions: state.positions.map((p) => ({ ...p, net: netOf(p) })) });
+  const account = () => ({ started: state.startBalance > 0, liquidated: Boolean(state.liquidatedAt), settled: settled(), equity: state.equity, positions: state.positions.map((p) => ({ ...p, net: netOf(p), targetPrice: targetOf(p) })) });
 
   return { init, start, exportState, importState, tick, account, getPublicStatus };
 }

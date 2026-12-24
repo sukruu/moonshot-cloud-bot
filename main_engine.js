@@ -1,19 +1,20 @@
 /**
  * 📡 ANA MOTOR: 8 long + 8 short sepet + günlük trend (2x) — yalnızca simülasyon
  *
- * Kurallar leveraged_combo_lab.js ile aynı, sepet 15+15 yerine 8+8. Ayrı bir kasa açmaz: sayfanın mevcut
+ * Kurallar leveraged_combo_lab.js ile aynı; farkı: sepet 15+15 yerine 8+8 ve %60 kârda satış. Ayrı bir kasa açmaz: sayfanın mevcut
  * kasasından devam eder ve kapanan her işlemi sayfanın geçmişine yazar.
  *   kasa (kapanan işlemler) = başlangıç + geçmişe yazılan net sonuçlar
  *   gösterilen kasa         = kasa + açık pozisyonların neti
  *
- * Geçmiş test: 2021 – Haz 2024 yılda +%141, Tem 2024 – Kas 2026 yılda +%88, en büyük düşüş -%52.
- * Aynı kurallar 8 Ekim – 23 Aralık 2026 arasında -%24: kârlılığı KANITLANMIŞ DEĞİLDİR.
+ * Geçmiş test (mumlar gerçek, Aralık 2026 funding'i tahmini): 2021 – Haz 2024 yılda +%143, Tem 2024 – 24 Ara 2026
+ * yılda +%107 (kâr al olmadan +%145 ve +%73), en büyük düşüş -%51; 8 Ekim – 24 Aralık 2026: -%4.
+ * %60 kuralı yaklaşık 80 sürüm denenerek seçildi: kârlılığı KANITLANMIŞ DEĞİLDİR. Canlı sonuca bakıp sık sık değiştirme.
  */
 
 const { createLeveragedComboLab } = require('./leveraged_combo_lab');
 
 // candidatePool geniş: likit coin sayısı 130'u geçince dar liste, geçmiş testte alınan bazı coinleri hiç görmüyordu
-const CONFIG = Object.freeze({ name: 'TAB1_8X8_2X', kTop: 8, bufferRank: 13, candidatePool: 400, initialBalance: 0 });
+const CONFIG = Object.freeze({ name: 'TAB1_8X8_2X', kTop: 8, bufferRank: 13, candidatePool: 400, initialBalance: 0, takeProfit: 0.6 });
 const SLEEVES = { TREND: { strategy: 'TREND30', label: 'Trend', days: 30 }, SEPET: { strategy: 'SEPET8', label: 'Sepet 8+8', days: 14 } };
 
 const round = (v, d) => Number(Number(v).toFixed(d));
@@ -35,7 +36,7 @@ function toHistoryRecord(p) {
 }
 
 /**
- * host: sunucudaki kasa — getBalance, setBalance, addTrade, save, onDecision, onLiquidated ve
+ * host: sunucudaki kasa — getBalance, setBalance, addTrade, save, onDecision, onLiquidated, onTakeProfit ve
  * closeLegacyPositions (eski motordan açık kalanları kapatır; hepsi kapandıysa true).
  */
 function createMainEngine({ host, ...deps }) {
@@ -44,6 +45,7 @@ function createMainEngine({ host, ...deps }) {
     onTradeClosed: (p) => host.addTrade(toHistoryRecord(p)),
     onDecision: host.onDecision,
     onLiquidated: (x) => { if (host.onLiquidated) host.onLiquidated(x); },
+    onTakeProfit: (p) => { if (host.onTakeProfit) host.onTakeProfit(toHistoryRecord(p)); },
     onStateChanged: () => { host.setBalance(lab.account().settled); host.save(); }
   });
   let starting = false;
@@ -72,11 +74,11 @@ function createMainEngine({ host, ...deps }) {
     return {
       started: a.started, equity: a.started ? a.equity : host.getBalance(), openPnl: a.positions.reduce((t, p) => t + p.net, 0),
       grossX: s.stats.grossX, longX: s.stats.longX, shortX: s.stats.shortX, btc: s.btc, stopped: a.liquidated || empty,
-      nextTrendStr: s.nextTrendStr, nextBasketStr: s.nextBasketStr, lastError: empty ? 'Kasa boş: motor başlamıyor. Devam etmek için SIFIRLA düğmesini kullan.' : s.lastError,
+      nextTrendAt: s.nextTrendAt, nextBasketAt: s.nextBasketAt, nextTrendStr: s.nextTrendStr, nextBasketStr: s.nextBasketStr, lastError: empty ? 'Kasa boş: motor başlamıyor. Devam etmek için Sıfırla düğmesini kullan.' : s.lastError,
       startedStr: s.startedStr, costUsd: s.stats.totalCostUsd, fundingUsd: s.stats.totalFundingUsd,
       positions: a.positions.map((p) => ({
         symbol: p.symbol, side: sideOf(p), sleeve: SLEEVES[p.sleeve].label, signalPct: p.signalPct, signalDays: SLEEVES[p.sleeve].days,
-        entryPrice: p.entryPrice, currentPrice: p.currentPrice, notional: Math.abs(p.qty) * p.currentPrice,
+        entryPrice: p.entryPrice, currentPrice: p.currentPrice, targetPrice: p.targetPrice, notional: Math.abs(p.qty) * p.currentPrice,
         movePct: (p.currentPrice / p.entryPrice - 1) * 100, pnl: p.net, openedAt: p.openedAt
       })).sort((x, y) => x.sleeve.localeCompare(y.sleeve) || x.side.localeCompare(y.side) || y.notional - x.notional)
     };

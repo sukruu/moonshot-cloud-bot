@@ -62,6 +62,7 @@ const mainEngine = createMainEngine({
     addTrade: (t) => addMainTrade(t),
     onDecision: (d) => notifyMainDecision(d),
     onLiquidated: (x) => notifyLiquidated(x),
+    onTakeProfit: (t) => notifyTradeClosed(t),
     save: () => {
       try { fs.writeFileSync(HISTORY_FILE, JSON.stringify(history.slice(0, 500), null, 2), 'utf8'); } catch (e) {}
       persistState();
@@ -588,6 +589,8 @@ function formatWaPrice(p) {
 
 function formatWaEngine(radarTag, strategy) {
   const tag = String(radarTag || '');
+  if (strategy === 'SEPET8') return '⚖️ Sepet 8+8';
+  if (strategy === 'TREND30') return '📈 Trend';
   if (strategy === 'BB_MR' || tag.includes('BB DÖNÜŞ')) return '🧲 BB Dönüş 2.2R';
   if (strategy === 'EMA_REJ' || tag.includes('EMA20 REDDİ')) return '📐 EMA20 Reddi 2.2R';
   if (strategy === 'SCOUT_S' || tag.includes('TREND SCOUT')) return '🎯 Trend Scout 15m';
@@ -746,7 +749,7 @@ function notifyMainDecision(d) {
 function notifyLiquidated({ equity, closed }) {
   if (!whatsappCfg.enabled) return;
   const title = '🛑 KASA BATTI: motor durdu';
-  const message = `${closed} pozisyonun hepsi kapatıldı.\n💰 Kalan kasa: $${equity.toFixed(2)}\nYeniden başlatmak için sitedeki SIFIRLA düğmesi gerekir.`;
+  const message = `${closed} pozisyonun hepsi kapatıldı.\n💰 Kalan kasa: $${equity.toFixed(2)}\nYeniden başlatmak için sitedeki Sıfırla düğmesi gerekir.`;
   if (whatsappCfg.ntfyTopic) sendNtfyNotification({ title, message, priority: 5, tags: ['rotating_light'] }).catch(() => {});
   if (whatsappCfg.phone && whatsappCfg.apiKey) sendWhatsAppMessage(`${title}\n${message}`).catch(() => {});
 }
@@ -4741,6 +4744,9 @@ function formatExitReasonCompact(reason) {
   } else if (reason.includes('Kilitli Kâr')) {
     short = '🔒 Kilitli Kâr';
     badgeClass = 'badge-exit-profit';
+  } else if (reason.startsWith('Kâr al ')) {
+    short = '🎯 ' + reason.replace('+', '');
+    badgeClass = 'badge-exit-tp';
   } else if (reason.includes('Manuel')) {
     short = '⚡ Manuel';
     badgeClass = 'badge-exit-manual';
@@ -4902,65 +4908,6 @@ function serveDashboardHtml() {
       align-items: center;
     }
 
-    /* UNIFIED AGENT & STATUS CARD */
-    .unified-agent-box {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 5px 7px;
-      margin-bottom: 6px;
-      box-shadow: var(--shadow-sm);
-    }
-    .mini-status-bar {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      background: var(--panel2);
-      padding: 3px 5px;
-      border-radius: 5px;
-      border: 1px solid var(--border);
-      margin-bottom: 4px;
-      gap: 3px;
-    }
-    .mini-status-chip {
-      display: flex;
-      align-items: center;
-      gap: 3px;
-    }
-    .mini-lbl {
-      font-size: 8px;
-      color: var(--muted);
-      font-weight: 800;
-      letter-spacing: 0.3px;
-    }
-    .agent-compact-list {
-      display: flex;
-      flex-direction: column;
-      gap: 3px;
-    }
-    .agent-row {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      font-size: 12.5px;
-      padding: 5px 2px;
-      border-radius: 6px;
-    }
-    .agent-row:hover { background: var(--panel2); }
-    .agent-name {
-      font-weight: 600;
-      white-space: nowrap;
-      font-size: 12.5px;
-      color: var(--text-secondary) !important;
-    }
-    .agent-row .status-pill {
-      font-size: 11px;
-      padding: 2px 8px;
-      max-width: 215px;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
     .status-pill {
       font-family: -apple-system, "Segoe UI", sans-serif;
       font-weight: 600;
@@ -4996,7 +4943,7 @@ function serveDashboardHtml() {
     .strat-card-sub { font-size: 9px; color: var(--muted); margin-top: 1px; }
 
     /* PARAMETERS */
-    .sidebar-section-title { font-size: 11px; font-weight: 650; color: var(--muted); text-transform: none; margin-bottom: 8px; margin-top: 14px; letter-spacing: 0; display:flex; align-items:center; gap:8px; }
+    .sidebar-section-title { font-size: 12.5px; font-weight: 650; color: var(--text-secondary); text-transform: none; margin-bottom: 8px; margin-top: 18px; letter-spacing: 0; display:flex; align-items:center; gap:8px; }
     .sidebar-section-title::after { content: ''; flex-grow: 1; height: 1px; background: var(--border); }
     .param-grid-2x2 { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin-bottom: 5px; }
     .param-card { background: var(--panel2); border: 1px solid var(--border); border-radius: 5px; padding: 5px 7px; transition: 0.15s ease; }
@@ -5006,30 +4953,40 @@ function serveDashboardHtml() {
     .param-input-wrap input { width: 58px; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 4px 6px; color: var(--text); font-family: 'JetBrains Mono', monospace; font-size: 13px; font-weight: 650; outline: none; }
     .param-static-val { display: flex; align-items: baseline; justify-content: space-between; padding: 4px 2px; font-family: 'JetBrains Mono', monospace; font-size: 13px; font-weight: 700; color: var(--text); }
     .param-unit { font-size: 9.5px; color: var(--muted); font-family: -apple-system, "Segoe UI", sans-serif; font-weight: 600; }
-    .sidebar-plan-card { background: var(--panel2); border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px; margin-bottom: 8px; display: flex; flex-direction: column; gap: 6px; }
-    .sidebar-plan-row { font-size: 11px; line-height: 1.4; color: var(--text-secondary); }
-    .sidebar-plan-row b { color: var(--text); font-weight: 700; }
 
-    /* HERO PERF */
-    .perf-hero-card {
-      background: linear-gradient(135deg, var(--green-bg) 0%, var(--panel) 100%);
-      border: 1px solid var(--green-border);
-      border-radius: 7px;
-      padding: 5px 8px;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 5px;
-      box-shadow: var(--shadow-sm);
-    }
-    .perf-hero-title { font-size: 8.5px; font-weight: 800; color: var(--muted); display: block; }
-    .perf-hero-sub { font-size: 9.5px; font-weight: 700; color: var(--green); }
-    .perf-hero-val { font-family: 'JetBrains Mono', monospace; font-size: 14px; font-weight: 900; color: var(--text); }
-
-    .perf-grid-4 { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin-bottom: 5px; }
-    .perf-mini-card { background: var(--panel2); border: 1px solid var(--border); border-radius: 5px; padding: 4px 6px; }
-    .perf-mini-label { font-size: 8px; color: var(--muted); display: block; }
-    .perf-mini-val { font-family: 'JetBrains Mono', monospace; font-size: 10.5px; font-weight: 800; color: var(--text); }
+    /* SOL PANEL */
+    .side-card { background: var(--panel2); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+    .side-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+    .side-label { font-size: 12px; color: var(--muted); }
+    .side-num { font-family: 'JetBrains Mono', monospace; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--text); }
+    .side-val { font-size: 13px; font-weight: 650; color: var(--text); text-align: right; white-space: nowrap; }
+    .side-hint { font-size: 12px; line-height: 1.45; color: var(--text-secondary); }
+    .kasa-val { font-family: 'JetBrains Mono', monospace; font-size: 32px; line-height: 1.15; font-weight: 800; letter-spacing: -1px; margin-top: 6px; color: var(--text); }
+    .kasa-pnl { font-size: 13px; font-weight: 650; }
+    .kasa-alert { margin-top: 10px; padding: 8px 10px; border-radius: 8px; background: var(--red-bg); color: var(--red); font-size: 12px; line-height: 1.45; }
+    .kasa-split { display: grid; grid-template-columns: 1fr 1fr; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+    .kasa-split > div + div { padding-left: 14px; border-left: 1px solid var(--border); }
+    .kasa-split .side-num { display: block; font-size: 17px; margin: 2px 0; }
+    .duo-bar { display: flex; gap: 3px; height: 8px; margin-bottom: 8px; }
+    .duo-bar i { border-radius: 4px; min-width: 4px; flex: 1 1 0; background: var(--border-accent); }
+    .duo-bar i.up { background: var(--green); }
+    .duo-bar i.down { background: var(--red); }
+    .duo-text { display: flex; justify-content: space-between; font-size: 12px; font-weight: 650; }
+    .kv { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 8px 0; border-top: 1px solid var(--border); font-size: 12.5px; color: var(--text-secondary); }
+    .kv:last-child { padding-bottom: 0; }
+    .kv .side-num { font-size: 13px; text-align: right; white-space: nowrap; }
+    .duo-text + .kv { margin-top: 12px; }
+    .next-list { display: flex; flex-direction: column; gap: 10px; }
+    .next-row { display: flex; align-items: center; gap: 10px; }
+    .side-icon { flex: 0 0 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; font-size: 15px; background: var(--panel); border: 1px solid var(--border); }
+    .next-row b { display: block; font-size: 13px; color: var(--text); }
+    .next-row .side-val { margin-left: auto; }
+    .rule-list { display: flex; flex-direction: column; gap: 12px; }
+    .rule-row { display: flex; gap: 10px; }
+    .rule-row b { font-size: 13px; color: var(--text); }
+    .rule-when { font-size: 11.5px; color: var(--muted); }
+    .rule-warn { margin-top: 12px; padding: 9px 11px; border-radius: 8px; background: var(--amber-bg); border: 1px solid var(--amber-border); font-size: 12px; line-height: 1.45; color: var(--text-secondary); }
+    .rule-warn b { color: var(--amber); }
 
     /* BUTTONS GRID */
     .action-buttons-grid {
@@ -5290,13 +5247,6 @@ function serveDashboardHtml() {
 
 
       /* Status & Perf cards on mobile */
-      .unified-agent-box { padding: 5px 7px; margin-bottom: 6px; }
-      .perf-hero-card { padding: 6px 9px; margin-bottom: 5px; }
-      .perf-hero-val { font-size: 16px; }
-      .perf-grid-4 { gap: 4px; margin-bottom: 6px; }
-      .perf-mini-card { padding: 4px 6px; }
-      .perf-mini-val { font-size: 10.5px; }
-
       /* Inputs - prevent iOS Safari auto-zoom */
       input[type="number"], input[type="text"] { font-size: 16px !important; }
       .param-card { padding: 6px 8px; }
@@ -5343,117 +5293,82 @@ function serveDashboardHtml() {
       <!-- SOL PANEL: MOTOR KONTROLÜ -->
       <div class="panel">
         <h2>
-          <span>🎛️ MOTOR KONTROLÜ</span>
+          <span>Motor</span>
           <button id="themeToggleBtn" onclick="toggleTheme()" class="theme-toggle-btn">☀️ Açık Mod</button>
         </h2>
 
-        <div class="sidebar-section-title" style="margin-top:0;">DURUM</div>
-        <div class="unified-agent-box">
-          <div class="mini-status-bar">
-            <div class="mini-status-chip">
-              <span class="mini-lbl">DURUM</span>
-              <span class="status-pill green" id="liveStatus" style="font-size:8.5px;padding:1.5px 5px;">ÇALIŞIYOR</span>
+        <div class="side-card">
+          <div class="side-row">
+            <span class="side-label">Kasa, açık işlemler dahil</span>
+            <span class="status-pill green" id="liveStatus">Çalışıyor</span>
+          </div>
+          <div class="kasa-val" id="stBalance">$${stats.equity}</div>
+          <div class="kasa-pnl" id="stPnl">–</div>
+          <div class="kasa-alert" id="enError" style="display:none;"></div>
+          <div class="kasa-split">
+            <div>
+              <span class="side-label">Açık işlemler</span>
+              <span class="side-num" id="stOpenPnl">–</span>
+              <span class="side-label" id="posCount">–</span>
             </div>
-            <div class="mini-status-chip">
-              <span class="mini-lbl">AÇIK</span>
-              <span class="status-pill purple" id="posCount" style="font-size:8.5px;padding:1.5px 5px;">${stats.activeCount}</span>
-            </div>
-            <div class="mini-status-chip">
-              <span class="mini-lbl">BTC</span>
-              <span class="status-pill" id="btcVal" style="font-size:8.5px;padding:1.5px 5px;color:${stats.btcIsGreen ? 'var(--green)' : 'var(--red)'};">${stats.btcTrend}</span>
+            <div>
+              <span class="side-label">Bugün kapanan</span>
+              <span class="side-num" id="stTodayPnl">–</span>
+              <span class="side-label" id="stTodaySub">–</span>
             </div>
           </div>
-          <div class="agent-compact-list">
-            <div class="agent-row">
-              <span class="agent-name">Motor</span>
-              <span class="status-pill green">8 long + 8 short + trend · 2x</span>
-            </div>
-            <div class="agent-row">
-              <span class="agent-name">Trend</span>
-              <span class="status-pill" id="enTrend">bekleniyor</span>
-            </div>
-            <div id="enError" style="display:none; font-size:10.5px; color:var(--red); line-height:1.4; padding-top:4px;"></div>
+        </div>
+
+        <div class="sidebar-section-title">Şu an elde ne var</div>
+        <div class="side-card">
+          <div class="duo-bar"><i id="barLong"></i><i id="barShort"></i></div>
+          <div class="duo-text"><span id="enLong" style="color:var(--green);">–</span><span id="enShort" style="color:var(--red);">–</span></div>
+          <div class="kv"><span>Toplam büyüklük</span><span class="side-val" id="enGross">–</span></div>
+          <div class="kv"><span>Trend bölümü</span><span class="side-val" id="enTrend">–</span></div>
+          <div class="side-hint" id="enTrendWhy"></div>
+        </div>
+
+        <div class="sidebar-section-title">Sıradaki kararlar</div>
+        <div class="side-card next-list">
+          <div class="next-row" id="nextBasketRow">
+            <span class="side-icon">⚖️</span>
+            <div><b>Sepet</b><span class="side-label" id="enNextBasket">–</span></div>
+            <span class="side-val" id="enInBasket">–</span>
+          </div>
+          <div class="next-row" id="nextTrendRow">
+            <span class="side-icon">📈</span>
+            <div><b>Trend</b><span class="side-label" id="enNextTrend">–</span></div>
+            <span class="side-val" id="enInTrend">–</span>
           </div>
         </div>
 
-        <div class="sidebar-section-title" style="margin-top:8px;">💰 SEANS PERFORMANSI</div>
-        <div class="perf-hero-card">
-          <div>
-            <span class="perf-hero-title">KASA (AÇIKLAR DAHİL)</span>
-            <span class="perf-hero-sub" id="stPnl">Toplam: ${stats.equityPnl >= 0 ? '+' : '-'}$${Math.abs(stats.equityPnl).toFixed(2)} (%${stats.equityRoi})</span>
-          </div>
-          <div class="perf-hero-val" id="stBalance">$${stats.equity}</div>
+        <div class="sidebar-section-title">Kapanan işlemler</div>
+        <div class="side-card">
+          <div class="duo-bar"><i id="barWin"></i><i id="barLoss"></i></div>
+          <div class="duo-text"><span id="stWins" style="color:var(--green);">–</span><span id="stLosses" style="color:var(--red);">–</span></div>
+          <div class="kv"><span>Toplam işlem</span><span class="side-num" id="stTotalTrades">–</span></div>
+          <div class="kv"><span>Kazanma oranı</span><span class="side-num" id="stWinRate">–</span></div>
+          <div class="kv"><span>Ort. kazanç / kayıp</span><span class="side-num" id="stAvgWinLoss">–</span></div>
+          <div class="kv" title="Toplam kâr ÷ toplam zarar (profit factor). 1'in üstü kârda demek."><span>Her $1 zarara karşı kâr</span><span class="side-num" id="stProfitFactor">–</span></div>
+          <div class="kv"><span>En iyi · <span id="stBestSym">–</span></span><span class="side-num" id="stBestTrade">–</span></div>
+          <div class="kv"><span>En kötü · <span id="stWorstSym">–</span></span><span class="side-num" id="stWorstTrade">–</span></div>
+          <div class="kv" title="Bu motor başladığından beri"><span>Masraf / funding</span><span class="side-num" id="enCost">–</span></div>
         </div>
 
-        <div class="perf-grid-4">
-          <div class="perf-mini-card">
-            <span class="perf-mini-label">Toplam İşlem</span>
-            <span class="perf-mini-val" id="stTotalTrades">${stats.totalTrades}${stats.activeCount > 0 ? ` (+${stats.activeCount} Açık)` : ''}</span>
+        <div class="sidebar-section-title">Kurallar</div>
+        <div class="side-card">
+          <div class="rule-list">
+            <div class="rule-row"><span class="side-icon">⚖️</span><div><b>Sepet</b> <span class="rule-when">her gün 19:00</span><div class="side-hint">Son 14 günün en güçlü 8 coininde long, en zayıf 8 coininde short. Toplamı kasanın 1 katı.</div></div></div>
+            <div class="rule-row"><span class="side-icon">🎯</span><div><b>Kâr al</b> <span class="rule-when">30 saniyede bir bakar</span><div class="side-hint">Sepetteki coin ilk alış fiyatına göre %60 kâra ulaşınca satılır, 7 gün yeniden alınmaz. Stop yok.</div></div></div>
+            <div class="rule-row"><span class="side-icon">📈</span><div><b>Trend</b> <span class="rule-when">her gün 03:00</span><div class="side-hint">BTC 100 günlük ortalamasının üstündeyse yükselen büyük coinlerde long, altındaysa nakitte bekler. En çok kasanın 1 katı.</div></div></div>
           </div>
-          <div class="perf-mini-card">
-            <span class="perf-mini-label">Kazanma %</span>
-            <span class="perf-mini-val" style="color:var(--green);" id="stWinRate">%${stats.winRate}</span>
-          </div>
-          <div class="perf-mini-card">
-            <span class="perf-mini-label">Kazan/Kaybet</span>
-            <span class="perf-mini-val" id="stWinsLosses">${stats.wins}K / ${stats.losses}Z</span>
-          </div>
-          <div class="perf-mini-card">
-            <span class="perf-mini-label">Açık Kâr/Zarar</span>
-            <span class="perf-mini-val" id="stOpenPnl">$${stats.openPnl}</span>
-          </div>
+          <div class="rule-warn"><b>Kârlılığı kanıtlanmış değil.</b> Geçmiş testte uzun vadede kazandırdı, ama kasa yolda yarıya indi. 8 Ekim – 24 Aralık 2026 testinde -%4.</div>
         </div>
 
-        <div class="perf-grid-4">
-          <div class="perf-mini-card" title="Bugün (TR) kapanan işlemlerin net kâr/zararı">
-            <span class="perf-mini-label">Bugün Kapanan · <span id="stTodaySub">${stats.todayTrades} işl (${stats.todayWins}K/${stats.todayLosses}Z)</span></span>
-            <span class="perf-mini-val" id="stTodayPnl" style="color:${parseFloat(stats.todayPnl) >= 0 ? 'var(--green)' : 'var(--red)'};">${parseFloat(stats.todayPnl) >= 0 ? '+$' : '-$'}${Math.abs(parseFloat(stats.todayPnl)).toFixed(2)} (${parseFloat(stats.todayRoi) >= 0 ? '+' : ''}%${stats.todayRoi})</span>
-          </div>
-          <div class="perf-mini-card" title="Toplam brüt kâr / toplam brüt zarar oranı ve ortalama işlem">
-            <span class="perf-mini-label">PF · <span id="stAvgWinLoss">+$${stats.avgWinUsd} / -$${Math.abs(parseFloat(stats.avgLossUsd)).toFixed(2)}</span></span>
-            <span class="perf-mini-val" id="stProfitFactor" style="color:${parseFloat(stats.profitFactor) >= 1 ? 'var(--green)' : 'var(--red)'};">PF ${stats.profitFactor}</span>
-          </div>
-          <div class="perf-mini-card" title="Tek işlemde en yüksek net kazanç">
-            <span class="perf-mini-label">En İyi · <span id="stBestSym">${escapeHtml(stats.bestTradeSym)}</span></span>
-            <span class="perf-mini-val" id="stBestTrade" style="color:${parseFloat(stats.bestTradeUsd) >= 0 ? 'var(--green)' : 'var(--red)'};">${parseFloat(stats.bestTradeUsd) >= 0 ? '+$' : '-$'}${Math.abs(parseFloat(stats.bestTradeUsd)).toFixed(2)}</span>
-          </div>
-          <div class="perf-mini-card" title="Tek işlemde en yüksek net zarar">
-            <span class="perf-mini-label">En Kötü · <span id="stWorstSym">${escapeHtml(stats.worstTradeSym)}</span></span>
-            <span class="perf-mini-val" id="stWorstTrade" style="color:${parseFloat(stats.worstTradeUsd) < 0 ? 'var(--red)' : 'var(--green)'};">${parseFloat(stats.worstTradeUsd) >= 0 ? '+$' : '-$'}${Math.abs(parseFloat(stats.worstTradeUsd)).toFixed(2)}</span>
-          </div>
-        </div>
-
-        <div class="sidebar-section-title">⏱️ MOTOR</div>
-        <div class="perf-grid-4">
-          <div class="perf-mini-card" title="Açık pozisyonların toplamı kasanın kaç katı">
-            <span class="perf-mini-label">Toplam Büyüklük</span>
-            <span class="perf-mini-val" id="enGross">-</span>
-          </div>
-          <div class="perf-mini-card" title="Bu motorun başından beri ödediği işlem masrafı ve funding">
-            <span class="perf-mini-label">Masraf / Funding</span>
-            <span class="perf-mini-val" id="enCost">-</span>
-          </div>
-          <div class="perf-mini-card">
-            <span class="perf-mini-label">Sonraki Sepet Kararı</span>
-            <span class="perf-mini-val" id="enNextBasket" style="font-size:11px;">-</span>
-          </div>
-          <div class="perf-mini-card">
-            <span class="perf-mini-label">Sonraki Trend Kararı</span>
-            <span class="perf-mini-val" id="enNextTrend" style="font-size:11px;">-</span>
-          </div>
-        </div>
-
-        <div class="sidebar-section-title">🧭 KURALLAR</div>
-        <div class="sidebar-plan-card">
-          <div class="sidebar-plan-row">⚖️ <b>Sepet (her gün 19:00):</b> son 14 günün en güçlü 8 coini long, en zayıf 8 coini short. Toplamı kasanın 1 katı. Coin başına stop yok.</div>
-          <div class="sidebar-plan-row">📈 <b>Trend (her gün 03:00):</b> BTC 100 günlük ortalamasının üstündeyse yükselen büyük coinlerde long, altındaysa nakit. En çok kasanın 1 katı.</div>
-          <div class="sidebar-plan-row">⚠️ <b>Kârlılığı kanıtlanmış değil.</b> Uzun testte kârlı, ama kasa yolda yarıya indi. 8 Ekim – 23 Aralık 2026 günlerinde -%24.</div>
-        </div>
-
-        <details id="cloudVaultDetails" style="margin-top:8px; background:var(--panel2); border:1px solid var(--border); border-radius:8px; padding:7px 9px;">
-          <summary style="cursor:pointer; display:flex; justify-content:space-between; align-items:center; list-style:none; font-size:10.5px; font-weight:800; color:var(--text);">
-            <span>☁️ BULUT YEDEK (GitHub Gist)</span>
-            <span id="cloudVaultPill" class="status-pill ${getCloudVaultPublicState().enabled ? 'green' : ''}" style="font-size:8.5px;padding:1.5px 6px;">${getCloudVaultPublicState().enabled ? 'AKTİF (KALICI)' : 'KURULMADI'}</span>
+        <details id="cloudVaultDetails" class="side-card" style="margin-top:10px;">
+          <summary style="cursor:pointer; display:flex; justify-content:space-between; align-items:center; list-style:none; font-size:13px; font-weight:650; color:var(--text);">
+            <span>☁️ Bulut yedek</span>
+            <span id="cloudVaultPill" class="status-pill ${getCloudVaultPublicState().enabled ? 'green' : ''}" style="font-size:11px;">${getCloudVaultPublicState().enabled ? 'Açık' : 'Kurulmadı'}</span>
           </summary>
           <div style="margin-top:7px; display:flex; flex-direction:column; gap:6px;">
             <div id="cloudVaultMeta" style="font-size:10px; color:var(--muted); line-height:1.35;">${getCloudVaultPublicState().enabled ? 'Render yeniden başlasa bile bakiye, geçmiş ve açık pozisyonlar otomatik kurtarılır.' : 'Render Environment içine <code>GITHUB_TOKEN</code> ve <code>BACKUP_GIST_ID</code> eklenince restart/deploy sıfırlaması tamamen biter.'}</div>
@@ -5461,10 +5376,10 @@ function serveDashboardHtml() {
           </div>
         </details>
 
-        <details id="waDetails" style="margin-top:8px; background:var(--panel2); border:1px solid var(--border); border-radius:8px; padding:7px 9px;">
-          <summary style="cursor:pointer; display:flex; justify-content:space-between; align-items:center; list-style:none; font-size:10.5px; font-weight:800; color:var(--text);">
-            <span>🔔 MOBİL BİLDİRİM (ntfy)</span>
-            <span id="waStatusPill" class="status-pill ${getWhatsAppPublicState().configured && getWhatsAppPublicState().enabled ? 'green' : ''}" style="font-size:8.5px;padding:1.5px 6px;">${getWhatsAppPublicState().configured ? (getWhatsAppPublicState().enabled ? (getWhatsAppPublicState().fromEnv ? 'AKTİF (KALICI)' : 'AKTİF') : 'KAPALI') : 'KURULMADI'}</span>
+        <details id="waDetails" class="side-card" style="margin-top:10px;">
+          <summary style="cursor:pointer; display:flex; justify-content:space-between; align-items:center; list-style:none; font-size:13px; font-weight:650; color:var(--text);">
+            <span>🔔 Telefon bildirimi</span>
+            <span id="waStatusPill" class="status-pill ${getWhatsAppPublicState().configured && getWhatsAppPublicState().enabled ? 'green' : ''}" style="font-size:11px;">${getWhatsAppPublicState().configured ? (getWhatsAppPublicState().enabled ? 'Açık' : 'Kapalı') : 'Kurulmadı'}</span>
           </summary>
           <div style="margin-top:8px; display:flex; flex-direction:column; gap:6px;">
             <div style="display:flex; gap:5px; align-items:center;">
@@ -5497,11 +5412,11 @@ function serveDashboardHtml() {
         </details>
 
         <div class="action-buttons-grid">
-          <a href="/api/download-csv" class="btn-action btn-secondary">📊 İŞLEM CSV</a>
-          <a href="/api/download-daily-csv" class="btn-action btn-secondary">📅 GÜNLÜK CSV</a>
+          <a href="/api/download-csv" class="btn-action btn-secondary">📊 İşlem CSV</a>
+          <a href="/api/download-daily-csv" class="btn-action btn-secondary">📅 Günlük CSV</a>
         </div>
         <div style="margin-top:4px;">
-          <button onclick="resetBalance()" class="btn-action btn-reset">🧹 SIFIRLA ($100)</button>
+          <button onclick="resetBalance()" class="btn-action btn-reset">🧹 Sıfırla ($100)</button>
         </div>
       </div>
 
@@ -5723,6 +5638,9 @@ function serveDashboardHtml() {
       } else if (reason.includes('Kilitli Kâr')) {
         short = '🔒 Kilitli Kâr';
         badgeClass = 'badge-exit-profit';
+      } else if (reason.startsWith('Kâr al ')) {
+        short = '🎯 ' + reason.replace('+', '');
+        badgeClass = 'badge-exit-tp';
       } else if (reason.includes('Manuel')) {
         short = '⚡ Manuel';
         badgeClass = 'badge-exit-manual';
@@ -5774,77 +5692,61 @@ function serveDashboardHtml() {
         if (data.whatsapp) syncWhatsAppUi(data.whatsapp);
         if (data.cloudVault) syncCloudVaultUi(data.cloudVault);
 
-        // Performans & İstatistikler
+        // Sol panel
         const setEl = function(id, txt, clr) { const el = document.getElementById(id); el.innerText = txt; if (clr) el.style.color = clr; };
         const tone = function(v) { return v > 0.005 ? 'var(--green)' : (v < -0.005 ? 'var(--red)' : 'var(--text)'); };
-        const eqPnl = Number(data.stats.equityPnl), openPnl = Number(data.stats.openPnl);
-        setEl('stBalance', '$' + data.stats.equity);
-        setEl('stPnl', 'Toplam: ' + (eqPnl >= 0 ? '+$' : '-$') + Math.abs(eqPnl).toFixed(2) + ' (%' + data.stats.equityRoi + ')', tone(eqPnl));
-        setEl('stOpenPnl', (openPnl >= 0 ? '+$' : '-$') + Math.abs(openPnl).toFixed(2), tone(openPnl));
-        const en = data.engine;
-        setEl('enGross', en.grossX.toFixed(2) + 'x (L ' + en.longX.toFixed(2) + ' · S ' + en.shortX.toFixed(2) + ')');
-        setEl('enCost', '-$' + en.costUsd.toFixed(2) + ' / ' + (en.fundingUsd >= 0 ? '+$' : '-$') + Math.abs(en.fundingUsd).toFixed(2));
-        setEl('enNextBasket', en.nextBasketStr);
-        setEl('enNextTrend', en.nextTrendStr);
-        setEl('enTrend', !en.btc ? 'ilk karar bekleniyor' : (en.btc.ok ? 'açık: BTC ortalamanın üstünde' : 'nakitte: BTC ortalamanın altında'));
-        const waiting = data.cloudVault.restorePending;
-        if (waiting) { setEl('stBalance', '…'); setEl('stPnl', 'Yedek bekleniyor'); }
-        const problem = waiting ? 'Bulut yedeği okunamadı, motor bekliyor. Yeniden deneniyor; kasa ve geçmiş yedek gelince görünecek.' : en.lastError;
-        setEl('enError', problem ? '⚠️ ' + problem : '');
-        document.getElementById('enError').style.display = problem ? 'block' : 'none';
-        const actCnt = Number(data.stats.activeCount) || 0;
-        document.getElementById("stTotalTrades").innerText = data.stats.totalTrades + (actCnt > 0 ? (' (+' + actCnt + ' Açık)') : '');
-        document.getElementById("stWinRate").innerText = '%' + data.stats.winRate;
-        document.getElementById("stWinsLosses").innerText = data.stats.wins + 'K / ' + data.stats.losses + 'Z';
-        const fmtSgnUsd = function(v) { const n = Number(v) || 0; return (n >= 0 ? '+$' : '-$') + Math.abs(n).toFixed(2); };
-        const tdPnlEl = document.getElementById("stTodayPnl");
-        if (tdPnlEl && data.stats.todayPnl !== undefined) {
-          const tdv = parseFloat(data.stats.todayPnl) || 0;
-          const tdr = parseFloat(data.stats.todayRoi) || 0;
-          tdPnlEl.innerText = fmtSgnUsd(tdv) + ' (' + (tdr >= 0 ? '+' : '') + '%' + data.stats.todayRoi + ')';
-          tdPnlEl.style.color = tdv >= 0 ? 'var(--green)' : 'var(--red)';
-        }
-        const tdSubEl = document.getElementById("stTodaySub");
-        if (tdSubEl && data.stats.todayTrades !== undefined) {
-          tdSubEl.innerText = data.stats.todayTrades + ' işl (' + data.stats.todayWins + 'K/' + data.stats.todayLosses + 'Z)';
-        }
-        const pfEl = document.getElementById("stProfitFactor");
-        if (pfEl && data.stats.profitFactor !== undefined) {
-          pfEl.innerText = 'PF ' + data.stats.profitFactor;
-          pfEl.style.color = parseFloat(data.stats.profitFactor) >= 1 ? 'var(--green)' : 'var(--red)';
-        }
-        const avgEl = document.getElementById("stAvgWinLoss");
-        if (avgEl && data.stats.avgWinUsd !== undefined) {
-          avgEl.innerText = '+$' + data.stats.avgWinUsd + ' / -$' + Math.abs(parseFloat(data.stats.avgLossUsd) || 0).toFixed(2);
-        }
-        const bestEl = document.getElementById("stBestTrade");
-        if (bestEl && data.stats.bestTradeUsd !== undefined) {
-          const bv = parseFloat(data.stats.bestTradeUsd) || 0;
-          bestEl.innerText = fmtSgnUsd(bv);
-          bestEl.style.color = bv >= 0 ? 'var(--green)' : 'var(--red)';
-        }
-        const bestSymEl = document.getElementById("stBestSym");
-        if (bestSymEl && data.stats.bestTradeSym) bestSymEl.innerText = data.stats.bestTradeSym;
-        const worstEl = document.getElementById("stWorstTrade");
-        if (worstEl && data.stats.worstTradeUsd !== undefined) {
-          const wv = parseFloat(data.stats.worstTradeUsd) || 0;
-          worstEl.innerText = fmtSgnUsd(wv);
-          worstEl.style.color = wv < 0 ? 'var(--red)' : 'var(--green)';
-        }
-        const worstSymEl = document.getElementById("stWorstSym");
-        if (worstSymEl && data.stats.worstTradeSym) worstSymEl.innerText = data.stats.worstTradeSym;
-        const liveSt = document.getElementById("liveStatus");
-        if (liveSt) {
-          const on = data.stats.botActive !== false;
-          liveSt.innerText = waiting ? 'BEKLİYOR' : on ? 'ÇALIŞIYOR' : 'DURDU';
-          liveSt.className = 'status-pill ' + (waiting ? 'amber' : on ? 'green' : '');
-        }
-        document.getElementById("posCount").innerText = data.stats.activeCount;
-        document.getElementById("histCount").innerText = data.historyCount;
+        const money = function(v) { const n = Number(v) || 0; return (n < -0.004 ? '-$' : n > 0.004 ? '+$' : '$') + Math.abs(n).toFixed(2); };
+        const st = data.stats, en = data.engine, waiting = data.cloudVault.restorePending;
+        const coin = function(sym) { return String(sym || '-').replace(/USDT$/, ''); };
+        const whole = function(v) { return '$' + Math.round(v).toLocaleString('tr-TR'); };
+        /** İki parçalı çubuk: a ve b oranında; ikisi de 0 ise gri kalır */
+        const duo = function(idA, idB, a, b) {
+          [[idA, a, 'up'], [idB, b, 'down']].forEach(function(x) { const el = document.getElementById(x[0]); el.style.flexGrow = a + b > 0 ? 100 * x[1] / (a + b) : 1; el.className = a + b > 0 ? x[2] : ''; el.style.display = a + b > 0 && !x[1] ? 'none' : ''; });
+        };
 
-        const btcEl = document.getElementById("btcVal");
-        btcEl.innerText = data.stats.btcTrend;
-        btcEl.style.color = data.stats.btcIsGreen ? 'var(--green)' : 'var(--red)';
+        const eqPnl = Number(st.equityPnl), eqRoi = Number(st.equityRoi), openPnl = Number(st.openPnl), todayPnl = Number(st.todayPnl) || 0;
+        setEl('stBalance', waiting ? '…' : '$' + st.equity);
+        setEl('stPnl', waiting ? 'Yedek bekleniyor' : 'Başlangıçtan beri ' + money(eqPnl) + ' (' + (eqRoi < 0 ? '-' : '+') + '%' + Math.abs(eqRoi).toFixed(1) + ')', waiting ? 'var(--muted)' : tone(eqPnl));
+        setEl('stOpenPnl', money(openPnl), tone(openPnl));
+        setEl('posCount', en.positions.length ? en.positions.length + ' pozisyon' : 'pozisyon yok');
+        setEl('stTodayPnl', money(todayPnl), tone(todayPnl));
+        setEl('stTodaySub', st.todayTrades ? st.todayTrades + ' işlem, ' + st.todayWins + ' kârlı' : 'işlem kapanmadı');
+        const problem = waiting ? 'Bulut yedeği okunamadı, motor bekliyor. Yeniden deneniyor; kasa ve geçmiş yedek gelince görünecek.' : en.lastError;
+        setEl('enError', problem || '');
+        document.getElementById('enError').style.display = problem ? 'block' : 'none';
+        const live = document.getElementById('liveStatus'), on = !en.stopped;
+        live.innerText = waiting ? 'Bekliyor' : on ? 'Çalışıyor' : 'Durdu';
+        live.className = 'status-pill ' + (waiting ? 'amber' : on ? 'green' : 'red');
+
+        const longs = en.positions.filter(function(p) { return p.side === 'LONG'; }).length, shorts = en.positions.length - longs;
+        duo('barLong', 'barShort', en.longX, en.shortX);
+        setEl('enLong', longs + ' long · ' + en.longX.toFixed(2) + 'x');
+        setEl('enShort', shorts + ' short · ' + en.shortX.toFixed(2) + 'x');
+        setEl('enGross', 'kasanın ' + en.grossX.toFixed(2) + ' katı');
+        setEl('enTrend', !en.btc ? 'ilk karar bekleniyor' : en.btc.ok ? 'Açık' : 'Nakitte', en.btc && en.btc.ok ? 'var(--green)' : 'var(--text)');
+        setEl('enTrendWhy', en.btc ? 'BTC ' + whole(en.btc.close) + ', 100 günlük ortalamasının (' + whole(en.btc.sma) + ') ' + (en.btc.ok ? 'üstünde.' : 'altında.') : '');
+
+        const dayOf = function(ms) { return new Date(ms).toLocaleDateString('tr-TR', { timeZone: 'Europe/Istanbul', day: 'numeric', month: 'long' }); };
+        const when = function(ms) {
+          const time = new Date(ms).toLocaleTimeString('tr-TR', { timeZone: 'Europe/Istanbul', hour: '2-digit', minute: '2-digit' });
+          return (dayOf(ms) === dayOf(Date.now()) ? 'bugün' : dayOf(ms) === dayOf(Date.now() + 86400000) ? 'yarın' : dayOf(ms)) + ' ' + time;
+        };
+        const left = function(ms) { const m = Math.ceil((ms - Date.now()) / 60000), h = Math.floor(m / 60); return m <= 0 ? 'şimdi' : (h ? h + ' sa ' : '') + (m % 60) + ' dk'; };
+        setEl('enNextBasket', when(en.nextBasketAt)); setEl('enInBasket', left(en.nextBasketAt));
+        setEl('enNextTrend', when(en.nextTrendAt)); setEl('enInTrend', left(en.nextTrendAt));
+        document.getElementById('nextTrendRow').style.order = en.nextTrendAt < en.nextBasketAt ? -1 : 0; // yakın olan üstte
+
+        duo('barWin', 'barLoss', Number(st.wins), Number(st.losses));
+        setEl('stWins', st.wins + ' kârlı');
+        setEl('stLosses', st.losses + ' zararlı');
+        setEl('stTotalTrades', st.totalTrades);
+        setEl('stWinRate', '%' + st.winRate);
+        setEl('stAvgWinLoss', money(st.avgWinUsd) + ' / ' + money(-Math.abs(st.avgLossUsd)));
+        setEl('stProfitFactor', '$' + st.profitFactor, tone(Number(st.profitFactor) - 1));
+        setEl('stBestSym', coin(st.bestTradeSym)); setEl('stBestTrade', money(st.bestTradeUsd), tone(Number(st.bestTradeUsd)));
+        setEl('stWorstSym', coin(st.worstTradeSym)); setEl('stWorstTrade', money(st.worstTradeUsd), tone(Number(st.worstTradeUsd)));
+        setEl('enCost', money(-en.costUsd) + ' / ' + money(en.fundingUsd));
+        document.getElementById("histCount").innerText = data.historyCount;
 
         const dBox = document.getElementById("dialogueBox");
         if (dBox && data.logs) {
@@ -5873,7 +5775,7 @@ function serveDashboardHtml() {
                 <td><span class="\${isLong ? 'badge-side-long' : 'badge-side-short'}">\${isLong ? '▲ LONG' : '▼ SHORT'}</span></td>
                 <td title="Son \${p.signalDays} gündeki fiyat değişimi">\${pct(p.signalPct, 1)} <span style="color:var(--muted);font-size:9.5px;">(\${p.signalDays} gün)</span></td>
                 <td>$\${p.notional.toFixed(2)}</td>
-                <td style="font-size:11px;">\${radarNum(p.entryPrice)} <span style="color:var(--blue);">➔</span> <b>\${radarNum(p.currentPrice)}</b></td>
+                <td style="font-size:11px;">\${radarNum(p.entryPrice)} <span style="color:var(--blue);">➔</span> <b>\${radarNum(p.currentPrice)}</b>\${p.targetPrice ? '<div style="font-size:10px;color:var(--muted);">kâr al: ' + radarNum(p.targetPrice) + '</div>' : ''}</td>
                 <td>\${pct(p.movePct, 2)}</td>
                 <td><span class="\${p.pnl >= 0 ? 'badge-pnl-pos' : 'badge-pnl-neg'}">\${usd(p.pnl)}</span></td>
                 <td style="color:var(--muted);font-size:10px;">\${opened(p)}</td>
@@ -5898,6 +5800,7 @@ function serveDashboardHtml() {
                   <div><span class="card-lbl">Giriş:</span> <span class="card-val">$\${radarNum(p.entryPrice)}</span></div>
                   <div><span class="card-lbl">Anlık:</span> <span class="card-val">$\${radarNum(p.currentPrice)} (\${pct(p.movePct, 2)})</span></div>
                   <div><span class="card-lbl">Tutar:</span> <span class="card-val">$\${p.notional.toFixed(2)}</span></div>
+                  <div><span class="card-lbl">Kâr al:</span> <span class="card-val">\${p.targetPrice ? '$' + radarNum(p.targetPrice) : '-'}</span></div>
                   <div><span class="card-lbl">Sinyal:</span> <span class="card-val">\${pct(p.signalPct, 1)} (\${p.signalDays} gün)</span></div>
                 </div>
               </div>
@@ -6040,13 +5943,13 @@ function serveDashboardHtml() {
       const pill = document.getElementById('cloudVaultPill');
       if (pill) {
         if (cv.enabled && !cv.lastError) {
-          pill.innerText = 'AKTİF (KALICI)';
+          pill.innerText = 'Açık';
           pill.className = 'status-pill green';
         } else if (cv.enabled && cv.lastError) {
           pill.innerText = 'UYARI';
           pill.className = 'status-pill amber';
         } else {
-          pill.innerText = 'KURULMADI';
+          pill.innerText = 'Kurulmadı';
           pill.className = 'status-pill';
         }
       }
@@ -6083,13 +5986,13 @@ function serveDashboardHtml() {
       const pill = document.getElementById('waStatusPill');
       if (pill) {
         if (wa.configured && wa.enabled) {
-          pill.innerText = wa.fromEnv ? 'AKTİF (KALICI)' : 'AKTİF';
+          pill.innerText = 'Açık';
           pill.className = 'status-pill green';
         } else if (wa.configured) {
-          pill.innerText = 'KAPALI';
+          pill.innerText = 'Kapalı';
           pill.className = 'status-pill';
         } else {
-          pill.innerText = 'KURULMADI';
+          pill.innerText = 'Kurulmadı';
           pill.className = 'status-pill';
         }
       }
