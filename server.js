@@ -60,6 +60,21 @@ try {
   console.error('Günlük Trend modülü yüklenemedi:', e && e.message);
 }
 
+// 🔥 Kombi 2x: stopsuz sepet + trend, ayrı $100 sanal kasa (kurallar leveraged_combo_lab.js içinde)
+let comboLab = null;
+try {
+  const { createLeveragedComboLab } = require('./leveraged_combo_lab');
+  comboLab = createLeveragedComboLab({
+    dataDir: DATA_DIR,
+    fetchBinance: (u) => fetchBinance(u),
+    isExcludedSymbol: (s) => NON_CRYPTO_OR_STABLE_EXACT.has(s),
+    onStateChanged: () => scheduleCloudBackup(false),
+    addMainLog: (m, t) => addLog(m, t)
+  });
+} catch (e) {
+  console.error('Kombi 2x modülü yüklenemedi:', e && e.message);
+}
+
 // --- EKRAN 1 BİREBİR AYARLARI (MARSCOIN V11.6 SHIELD-15M PRO — GERÇEK BİNANCE 15M · 2.2R TP · 60DK ZARAR SOĞUMA · BTC 15M/24S KALKANI · NO-BE RUNNER · GİST BULUT YEDEK) ---
 let CONFIG = {
   initialBalance: 100.0,     // Bakiye 100 Dolar
@@ -825,6 +840,7 @@ function initStorage() {
     rewriteCsvFile();
     if (neutralBasket) { try { neutralBasket.init(); } catch (e) {} }
     if (trendLab) trendLab.init();
+    if (comboLab) comboLab.init();
   } catch (err) {
     addLog(`Dosya okuma: ${err.message}`, 'WARN');
   }
@@ -1012,6 +1028,7 @@ function buildCloudBackupPayload() {
     circuitRecoveryArmed,
     neutralBasket: neutralBasket ? neutralBasket.exportState() : null,
     trendLab: trendLab ? trendLab.exportState() : null,
+    comboLab: comboLab ? comboLab.exportState() : null,
     history: history.slice(0, 500)
   };
 }
@@ -1139,6 +1156,7 @@ async function restoreFromCloudVault() {
       try { neutralBasket.importState(body.neutralBasket); } catch (e) {}
     }
     if (trendLab && body.trendLab) trendLab.importState(body.trendLab);
+    if (comboLab && body.comboLab) comboLab.importState(body.comboLab);
     if (body.resetEpoch) resetEpoch = body.resetEpoch;
     if (body.initialBalance && !isNaN(body.initialBalance)) CONFIG.initialBalance = parseFloat(body.initialBalance);
     if (body.balance !== undefined && !isNaN(body.balance)) {
@@ -6533,6 +6551,7 @@ function serveDashboardHtml() {
       <button class="tab-btn" id="tabNeutral" onclick="switchView('neutralBasketView')" style="color:#a78bfa;">⚖️ 2. BTC-NÖTR SEPET LAB</button>
       <button class="tab-btn" id="tabRadar" onclick="switchView('scanner15mView')" style="color:#38bdf8;">⏪ 3. 15DK REPLAY & EXCEL AKTARICI</button>
       <button class="tab-btn" id="tabTrend" onclick="switchView('trendLabView')" style="color:var(--green);">📈 4. GÜNLÜK TREND LAB</button>
+      <button class="tab-btn" id="tabCombo" onclick="switchView('comboLabView')" style="color:var(--amber);">🔥 5. KOMBİ 2x</button>
     </div>
 
     <div class="dashboard" id="liveView">
@@ -6964,6 +6983,56 @@ function serveDashboardHtml() {
       </div>
     </div>
 
+    <style>#comboLabView .perf-mini-card > span { display:block; }</style>
+    <div id="comboLabView" style="display:none; width:100%; margin-top:8px;">
+      <div class="panel" style="width:100%; max-width:100%; margin-bottom:12px;">
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:10px;">
+          <div style="flex:1; min-width:260px;">
+            <h2 style="margin:0; color:var(--amber);">🔥 KOMBİ 2x (SİMÜLASYON)</h2>
+            <div style="font-size:12px; color:var(--muted); margin-top:4px;">
+              Diğer sekmelerden bağımsız <b>$100 sanal kasa</b>. Aynı kasayı iki sistem kullanır: <b>Trend</b> (03:00, yükselen büyük coinlerde long) ve <b>Sepet</b> (19:00, en güçlü 15 coin long + en zayıf 15 coin short). Toplam pozisyon hedefi kasanın en fazla 2 katı. Stop yok.
+            </div>
+            <div style="font-size:12px; color:var(--amber); margin-top:6px;">
+              ⚠️ Kârlılığı kanıtlanmış değil. Geçmiş testte (2021 – Kas 2026) yıllık +%79 getiri, ama yolda -%51 düşüş ve her 10 ayın 4-5'i eksi. Son 2,5 ayda (8 Ekim – 23 Aralık 2026) ise $100'ü $97,5 yapardı. Kurallar bilerek donduruldu; ayar düğmesi yok.
+            </div>
+            <div id="cbMeta" style="font-size:11px; color:var(--muted); margin-top:6px;">Durum yükleniyor...</div>
+          </div>
+          <a href="/api/combo/download-csv" class="theme-toggle-btn" style="text-decoration:none;">📥 Kombi CSV</a>
+        </div>
+        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(165px, 1fr)); gap:8px; margin-top:12px;">
+          <div class="perf-mini-card" style="padding:10px;"><span class="perf-mini-label">KASA</span><span class="perf-mini-val" id="cbEquity" style="font-size:18px;">-</span><span id="cbRoi" style="font-size:11px; color:var(--muted);">-</span></div>
+          <div class="perf-mini-card" style="padding:10px;"><span class="perf-mini-label">AYNI SÜREDE BTC</span><span class="perf-mini-val" id="cbBtcHold" style="font-size:16px;">-</span><span id="cbDays" style="font-size:11px; color:var(--muted);">-</span></div>
+          <div class="perf-mini-card" style="padding:10px;"><span class="perf-mini-label">EN BÜYÜK DÜŞÜŞ</span><span class="perf-mini-val" id="cbDd" style="font-size:16px;">-</span><span id="cbCurDd" style="font-size:11px; color:var(--muted);">-</span></div>
+          <div class="perf-mini-card" style="padding:10px;"><span class="perf-mini-label">TOPLAM BÜYÜKLÜK</span><span class="perf-mini-val" id="cbGross" style="font-size:16px;">-</span><span id="cbSides" style="font-size:11px; color:var(--muted);">-</span></div>
+          <div class="perf-mini-card" style="padding:10px;"><span class="perf-mini-label">TREND / SEPET KÂRI</span><span class="perf-mini-val" id="cbLegs" style="font-size:14px;">-</span><span id="cbBtc" style="font-size:11px; color:var(--muted);">-</span></div>
+          <div class="perf-mini-card" style="padding:10px;"><span class="perf-mini-label">MASRAF / FUNDING</span><span class="perf-mini-val" id="cbCost" style="font-size:14px;">-</span><span id="cbTrades" style="font-size:11px; color:var(--muted);">-</span></div>
+        </div>
+      </div>
+      <div class="panel" style="width:100%; max-width:100%; margin-bottom:12px;">
+        <h2 style="margin:0 0 8px 0;">AÇIK POZİSYONLAR</h2>
+        <div style="overflow:auto; max-height:460px;"><table>
+          <thead><tr><th>Sistem</th><th>Koin</th><th>Yön</th><th>Sinyal</th><th>Tutar</th><th>Giriş / Anlık</th><th>Fiyat</th><th>Net</th><th>Funding</th><th>Açılış</th></tr></thead>
+          <tbody id="tbodyCbPos"></tbody>
+        </table></div>
+      </div>
+      <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(min(420px, 100%), 1fr)); gap:12px;">
+        <div class="panel" style="width:100%; max-width:100%;">
+          <h2 style="margin:0 0 8px 0;">KARARLAR</h2>
+          <div style="overflow:auto; max-height:320px;"><table>
+            <thead><tr><th>Zaman</th><th>Sistem</th><th>Açılan</th><th>Kapanan</th><th>Büyüklük</th><th>Kasa</th></tr></thead>
+            <tbody id="tbodyCbDec"></tbody>
+          </table></div>
+        </div>
+        <div class="panel" style="width:100%; max-width:100%;">
+          <h2 style="margin:0 0 8px 0;">KAPANAN İŞLEMLER</h2>
+          <div style="overflow:auto; max-height:320px;"><table>
+            <thead><tr><th>Kapanış</th><th>Sistem</th><th>Koin</th><th>Fiyat</th><th>Net</th><th>Neden</th></tr></thead>
+            <tbody id="tbodyCbClosed"></tbody>
+          </table></div>
+        </div>
+      </div>
+    </div>
+
     <div id="scanner15mView" style="display:none; width:100%; margin-top:8px;">
       <!-- ⏪ TÜM BİNANCE GEÇMİŞ REPLAY & LONG vs SHORT EXCEL AKTARICI -->
       <div class="panel" style="border:1px solid rgba(56,189,248,0.35);">
@@ -7066,6 +7135,12 @@ function serveDashboardHtml() {
       if (tabTrend) tabTrend.classList.toggle('active', id === 'trendLabView');
       clearInterval(trendLabTimer);
       if (id === 'trendLabView') { loadTrendLab(); trendLabTimer = setInterval(loadTrendLab, 15000); }
+      var combo = document.getElementById('comboLabView');
+      if (combo) combo.style.display = id === 'comboLabView' ? 'block' : 'none';
+      var tabCombo = document.getElementById('tabCombo');
+      if (tabCombo) tabCombo.classList.toggle('active', id === 'comboLabView');
+      clearInterval(comboLabTimer);
+      if (id === 'comboLabView') { loadComboLab(); comboLabTimer = setInterval(loadComboLab, 15000); }
       var tabLive = document.getElementById('tabLive');
       var tabNeutral = document.getElementById('tabNeutral');
       var tabRadar = document.getElementById('tabRadar');
@@ -7118,6 +7193,47 @@ function serveDashboardHtml() {
       document.getElementById('tbodyTlClosed').innerHTML = d.closedTrades.length ? d.closedTrades.map(function(t) {
         return '<tr><td style="font-size:10px;">' + t.closedAt + '</td><td><b>' + coin(t.symbol) + '</b></td><td>' + pct(t.movePct, 1) + '</td><td style="font-weight:700;color:' + tone(t.netUsd) + ';">' + usd(t.netUsd) + '</td><td style="font-size:11px;">' + t.reason + '</td></tr>';
       }).join('') : empty(5, 'Henüz kapanan işlem yok.');
+    }
+    var comboLabTimer = null;
+    function loadComboLab() {
+      fetch('/api/combo/status').then(function(r){ return r.json(); }).then(renderComboLab).catch(function(){
+        document.getElementById('cbMeta').innerText = 'Durum alınamadı, tekrar denenecek.';
+      });
+    }
+    function renderComboLab(d) {
+      if (!d || !d.stats) { document.getElementById('cbMeta').innerText = 'Modül yüklenemedi.'; return; }
+      var s = d.stats;
+      var set = function(id, txt, clr) { var el = document.getElementById(id); if (el) { el.innerText = txt; if (clr) el.style.color = clr; } };
+      var tone = function(v) { return v > 0 ? 'var(--green)' : (v < 0 ? 'var(--red)' : 'var(--text)'); };
+      var usd = function(v, n) { return (v < 0 ? '-$' : '+$') + Math.abs(v).toFixed(n === undefined ? 2 : n); };
+      var pct = function(v, n) { return (v < 0 ? '-%' : '+%') + Math.abs(v).toFixed(n === undefined ? 2 : n); };
+      var coin = function(x) { return String(x).replace('USDT', ''); };
+      var list = function(a) { return a && a.length ? a.map(coin).join(', ') : '-'; };
+      var sys = function(x) { return x === 'TREND' ? 'Trend' : 'Sepet'; };
+      var net = function(v) { return '<td style="font-weight:700;color:' + tone(v) + ';">' + usd(v) + '</td>'; };
+      var rows = function(id, a, n, empty, f) { document.getElementById(id).innerHTML = a.length ? a.map(function(x) { return '<tr>' + f(x) + '</tr>'; }).join('') : '<tr><td colspan="' + n + '" style="text-align:center;color:var(--muted);padding:14px;">' + empty + '</td></tr>'; };
+      set('cbMeta', 'Başlangıç: ' + d.startedStr + ' · Sonraki trend kararı: ' + d.nextTrendStr + ' · Sonraki sepet kararı: ' + d.nextBasketStr + (d.lastError ? ' · ⚠️ ' + d.lastError : ''));
+      set('cbEquity', '$' + s.equity.toFixed(2), tone(s.pnlUsd));
+      set('cbRoi', usd(s.pnlUsd) + ' (' + pct(s.roiPct) + ')');
+      set('cbBtcHold', pct(s.btcHoldPct), tone(s.btcHoldPct));
+      set('cbDays', d.daysRunning + ' gündür çalışıyor');
+      set('cbDd', '-%' + s.maxDdPct.toFixed(2));
+      set('cbCurDd', 'Şu an: -%' + s.currentDdPct.toFixed(2) + ' · Zirve: $' + s.peakEquity.toFixed(2));
+      set('cbGross', s.grossX.toFixed(2) + 'x');
+      set('cbSides', 'Long ' + s.longX.toFixed(2) + 'x · Short ' + s.shortX.toFixed(2) + 'x');
+      set('cbLegs', usd(s.trendUsd) + ' / ' + usd(s.basketUsd));
+      set('cbBtc', d.btc ? (d.btc.ok ? 'Trend açık: BTC ortalamanın üstünde' : 'Trend nakitte: BTC ortalamanın altında') : 'İlk karar bekleniyor');
+      set('cbCost', '-$' + s.totalCostUsd.toFixed(2) + ' / ' + usd(s.totalFundingUsd, 3));
+      set('cbTrades', s.openCount + ' açık · ' + s.closedCount + ' kapanan (' + s.wins + ' kârlı)');
+      rows('tbodyCbPos', d.positions, 10, 'İlk karar bekleniyor...', function(p) {
+        return '<td>' + sys(p.sleeve) + '</td><td><b>' + coin(p.symbol) + '</b></td><td style="font-weight:700;color:' + (p.side === 'LONG' ? 'var(--green)' : 'var(--red)') + ';">' + p.side + '</td><td>' + pct(p.signalPct, 1) + '</td><td>$' + p.notional.toFixed(2) + '</td><td style="font-size:10px;">' + radarNum(p.entryPrice) + ' ➔ ' + radarNum(p.currentPrice) + '</td><td>' + pct(p.movePct, 1) + '</td>' + net(p.netUsd) + '<td>' + usd(p.fundingUsd, 3) + '</td><td style="font-size:10px;">' + p.openedAt + '</td>';
+      });
+      rows('tbodyCbDec', d.decisions, 6, 'Henüz karar yok.', function(x) {
+        return '<td style="font-size:10px;">' + x.time + '</td><td>' + sys(x.sleeve) + '</td><td>' + list(x.opened) + '</td><td>' + list(x.closed) + '</td><td>' + x.gross.toFixed(2) + 'x</td><td>$' + x.equity.toFixed(2) + '</td>';
+      });
+      rows('tbodyCbClosed', d.closedTrades, 6, 'Henüz kapanan işlem yok.', function(t) {
+        return '<td style="font-size:10px;">' + t.closedAt + '</td><td>' + sys(t.sleeve) + '</td><td><b>' + coin(t.symbol) + '</b> ' + t.side + '</td><td>' + pct(t.movePct, 1) + '</td>' + net(t.netUsd) + '<td style="font-size:11px;">' + t.reason + '</td>';
+      });
     }
     function renderNeutralBasket(nb) {
       if (!nb || !nb.stats) return;
@@ -9209,6 +9325,23 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (pathname === '/api/combo/status') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(comboLab ? comboLab.getPublicStatus() : { ok: false, error: 'Modül aktif değil' }));
+    return;
+  }
+
+  if (pathname === '/api/combo/download-csv') {
+    const buf = Buffer.from(comboLab ? comboLab.buildCsvExport() : '\uFEFFTip\n', 'utf8');
+    res.writeHead(200, {
+      'Content-Type': 'text/csv; charset=utf-8',
+      'Content-Disposition': 'attachment; filename="moonshot_kombi_2x.csv"',
+      'Content-Length': buf.length
+    });
+    res.end(buf);
+    return;
+  }
+
   if (pathname === '/api/daily-summary') {
     const days = buildDailySummary(history);
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -9308,6 +9441,10 @@ const server = http.createServer(async (req, res) => {
     if (trendLab) {
       setTimeout(() => trendLab.tick(), 20000); // Açılışta diğer motorların ilk taramasıyla çakışmasın
       setInterval(() => trendLab.tick(), 30000);
+    }
+    if (comboLab) {
+      setTimeout(() => comboLab.tick(), 45000);
+      setInterval(() => comboLab.tick(), 30000);
     }
 
     // ☁️ 10 Dakikalık Bulut Yedek Güvenlik Senkronu

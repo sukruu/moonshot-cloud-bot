@@ -1,0 +1,522 @@
+/**
+ * ============================================================================
+ * 🔥 KOMBİ 2x (stopsuz sepet + günlük trend) — yalnızca simülasyon
+ * ============================================================================
+ * Diğer motorlardan bağımsız, ayrı $100 sanal kasa. İki parça aynı kasayı kullanır:
+ *
+ *  TREND (00:00 UTC / 03:00 TR): daily_trend_lab.js ile aynı kurallar. BTC 100 günlük ortalamasının
+ *    üstündeyse son 30 günde yükselen büyük coinler LONG, değilse nakit. En çok kasanın 1 katı.
+ *  SEPET (16:00 UTC / 19:00 TR): 14 günlük 4s Sharpe momentumuna göre en güçlü 15 coin LONG, en zayıf
+ *    15 coin SHORT; oynaklığa ters ağırlık. Toplam kasanın 1 katı. STOP YOK.
+ *
+ *  "2x" = toplam pozisyon hedefi en fazla kasanın 2 katı (borsadaki teminat ayarı değil). Trend %25 bandıyla
+ *    ayarlandığı için fiyat oynadıkça 2.1–2.3x görülebilir.
+ *  Masraf (tek yön): trend %0.10, sepet %0.07 + gerçekleşen funding kayıtları.
+ *
+ * Kurallar DONDURULMUŞTUR; sonuca bakıp değiştirme. Geçmiş test (2021 – Kas 2026, kapanan coinler dahil):
+ * yıllık +%79, en büyük düşüş -%51, Sharpe 1.52 (%95 aralık 0.61..2.30), 72 ayın 32'si eksi.
+ * Kurallar seçildikten sonra bakılan 1-23 Aralık 2026: -%6.7 (8 Ekim - 23 Aralık: -%2.5; Aralık funding'i 0 sayıldı).
+ * Stopun kaldırılması eski veriye bakılarak seçildi: kârlılığı KANITLANMIŞ DEĞİLDİR.
+ * ============================================================================
+ */
+
+const fs = require('fs');
+const path = require('path');
+const trend = require('./daily_trend_lab');
+
+const H4 = 4 * 3600000;
+const DAY = 86400000;
+const TR_TZ = 'Europe/Istanbul';
+
+const CFG = Object.freeze({
+  name: 'COMBO2X_NOSTOP',
+  initialBalance: 100,
+  leverage: 2,             // Her parça kasanın leverage/2 = 1 katıyla çalışır
+  trendCost: 0.001,
+  basketCost: 0.0007,
+  basketHourUtc: 16,
+  kTop: 15,
+  bufferRank: 24,          // Eldeki coin ilk 24 içindeyse korunur
+  lookbackBars: 84,        // 14 gün x 4s
+  minScored: 34,
+  maxCandidates: 110,
+  minVolUsd: 1e7,
+  minPrice: 0.02,
+  fundingGuard: 0.0008,
+  majors: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT'],
+  liquidationBuffer: 0.05, // Kasa, toplam pozisyonun %5'ine inerse borsa pozisyonları kapatırdı
+  maxAttempts: 6
+});
+const LEG = CFG.leverage / 2;
+
+const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
+const round = (v, d) => Number(num(v).toFixed(d));
+const dayStart = (ms) => Math.floor(ms / DAY) * DAY;
+const basketSlot = (ms) => dayStart(ms - CFG.basketHourUtc * 3600000) + CFG.basketHourUtc * 3600000;
+const trDateTime = (ms) => new Date(ms).toLocaleString('tr-TR', { timeZone: TR_TZ });
+const monthStart = (ms) => { const d = new Date(ms); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1); };
+
+/** Binance 4s mumları -> Map(açılış ms -> { h, l, c, q }) */
+function toBars(rows) {
+  const m = new Map();
+  for (const r of rows || []) if (num(r[4]) > 0) m.set(num(r[0]), { h: num(r[2]), l: num(r[3]), c: num(r[4]), q: num(r[7]) });
+  return m;
+}
+
+/** Bir coinin 14 günlük puanı; end = kapanmış son mumun bitişi. Veri eksikse null. */
+function scoreCoin(bars, end) {
+  const n = CFG.lookbackBars;
+  let s = 0, s2 = 0, tr = 0, vol = 0;
+  for (let k = 1; k <= n; k++) {
+    const x = bars.get(end - k * H4), prev = bars.get(end - (k + 1) * H4);
+    if (!x || !prev) return null;
+    const r = Math.log(x.c / prev.c);
+    s += r; s2 += r * r;
+    if (k <= 4) tr += Math.max(x.h - x.l, Math.abs(x.h - prev.c), Math.abs(x.l - prev.c)) / prev.c * 100;
+    if (k <= 6) vol += x.q;
+  }
+  const mu = s / n;
+  return { score: (mu / Math.sqrt(Math.max(1e-8, s2 / n - mu * mu))) * Math.sqrt(n), atr: tr / 8, vol, ret14: (Math.exp(s) - 1) * 100 };
+}
+
+/**
+ * Sepet seçimi. coins: [{ sym, bars, price, funding }], prev: Map(sym -> +1/-1) eldeki sepet.
+ * Dönen w, sepetin 1 kat büyüklüğü içindeki paydır (her taraf toplam 0.5). Yeterli coin yoksa null.
+ */
+function pickBasket(coins, prev, end) {
+  const scored = [];
+  for (const x of coins) {
+    if (!(x.price >= CFG.minPrice) || CFG.majors.includes(x.sym)) continue;
+    const s = scoreCoin(x.bars, end);
+    if (!s || s.atr < 0.25 || s.atr > 12 || (s.vol < CFG.minVolUsd && !prev.has(x.sym))) continue;
+    scored.push({ sym: x.sym, funding: num(x.funding), ...s });
+  }
+  scored.sort((a, b) => b.vol - a.vol);
+  const ranked = scored.filter((x, i) => i < CFG.maxCandidates || prev.has(x.sym)).sort((a, b) => b.score - a.score);
+  if (ranked.length < CFG.minScored) return null;
+
+  const pick = (list, side, taken) => {
+    const ok = (x) => !taken.has(x.sym) && side * x.funding < CFG.fundingGuard;
+    const out = list.filter((x, i) => i < CFG.bufferRank && prev.get(x.sym) === side && ok(x)).slice(0, CFG.kTop);
+    for (const x of list) {
+      if (out.length >= CFG.kTop) break;
+      if (ok(x) && !out.includes(x)) out.push(x);
+    }
+    return out;
+  };
+  const longs = pick(ranked, 1, new Set());
+  const shorts = pick([...ranked].reverse(), -1, new Set(longs.map((x) => x.sym)));
+  const weigh = (list, side) => {
+    const inv = (x) => 1 / Math.max(0.8, Math.min(4, x.atr)), total = list.reduce((a, x) => a + inv(x), 0);
+    return list.map((x) => ({ sym: x.sym, side, score: x.score, ret14: x.ret14, w: 0.5 * inv(x) / total }));
+  };
+  return [...weigh(longs, 1), ...weigh(shorts, -1)];
+}
+
+function createLeveragedComboLab(deps) {
+  const { dataDir, fetchBinance, isExcludedSymbol, onStateChanged, addMainLog } = deps;
+  const clock = deps.now || (() => Date.now());
+  const pause = deps.pause || ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const STATE_FILE = path.join(dataDir, 'leveraged_combo_state.json');
+  const NAMES = { TREND: 'Trend', SEPET: 'Sepet' };
+
+  let state = freshState();
+  let busy = false;
+
+  function freshState() {
+    const sleeve = () => ({ key: null, attempts: 0, nextAttemptAt: 0, error: null, cash: 0 });
+    return {
+      version: 'LC_V1',
+      startedAt: clock(),
+      cash: CFG.initialBalance,       // gerçekleşmiş kasa = 100 + iki parçanın cash toplamı
+      equity: CFG.initialBalance,
+      peakEquity: CFG.initialBalance,
+      maxDrawdownPct: 0,
+      liquidatedAt: null,
+      sleeves: { TREND: sleeve(), SEPET: sleeve() },
+      universeMonth: null,
+      universe: [],
+      btc: null,
+      btcStartPrice: 0,
+      btcPrice: 0,
+      totalCostUsd: 0,
+      totalFundingUsd: 0,             // + alınan, - ödenen
+      closedCount: 0,
+      wins: 0,
+      fundingMissing: false,
+      nextFundingCheckAt: 0,
+      positions: [],                  // qty işaretli: + LONG, - SHORT
+      closedTrades: [],
+      decisions: [],
+      snapshots: [],
+      logs: []
+    };
+  }
+
+  function log(msg, type = 'INFO') {
+    state.logs.unshift({ time: trDateTime(clock()), type, msg });
+    if (state.logs.length > 40) state.logs.length = 40;
+    if (typeof addMainLog === 'function' && type !== 'INFO') addMainLog(`🔥 [KOMBİ 2x]: ${msg}`, type);
+  }
+
+  function persist() {
+    try { fs.writeFileSync(STATE_FILE, JSON.stringify(state), 'utf8'); } catch (e) { log(`Kayıt yazılamadı: ${e.message}`, 'WARN'); }
+    if (typeof onStateChanged === 'function') { try { onStateChanged(); } catch (e) {} }
+  }
+
+  function isValidState(s) {
+    return Boolean(s && typeof s === 'object' && s.version === 'LC_V1' && Array.isArray(s.positions) && Number.isFinite(s.cash) && s.sleeves && s.sleeves.TREND && s.sleeves.SEPET);
+  }
+
+  function init() {
+    try {
+      const s = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+      if (!isValidState(s)) return false;
+      state = { ...freshState(), ...s };
+      return true;
+    } catch (e) { return false; }
+  }
+
+  const exportState = () => ({ ...state, snapshots: state.snapshots.slice(0, 400), closedTrades: state.closedTrades.slice(0, 400), decisions: state.decisions.slice(0, 120), logs: state.logs.slice(0, 20) });
+
+  function importState(incoming) {
+    if (!isValidState(incoming)) return false;
+    state = { ...freshState(), ...incoming };
+    try { fs.writeFileSync(STATE_FILE, JSON.stringify(state), 'utf8'); } catch (e) {}
+    return true;
+  }
+
+  // ---- Muhasebe ----
+  const grossOf = (ps) => ps.reduce((a, p) => a + Math.abs(p.qty) * p.currentPrice, 0);
+  const openPnl = (ps) => ps.reduce((a, p) => a + p.qty * (p.currentPrice - p.entryPrice), 0);
+
+  function book(p, usd) {
+    state.cash += usd;
+    state.sleeves[p.sleeve].cash += usd;
+  }
+
+  function charge(p, notional) {
+    const c = Math.abs(notional) * (p.sleeve === 'TREND' ? CFG.trendCost : CFG.basketCost);
+    book(p, -c); state.totalCostUsd += c; p.costUsd += c;
+    return c;
+  }
+
+  function markEquity() {
+    state.equity = state.cash + openPnl(state.positions);
+    if (state.equity > state.peakEquity) state.peakEquity = state.equity;
+    state.maxDrawdownPct = Math.max(state.maxDrawdownPct, (1 - state.equity / state.peakEquity) * 100);
+  }
+
+  function closePosition(p, reason, now) {
+    const cost = charge(p, p.qty * p.currentPrice);
+    const g = p.qty * (p.currentPrice - p.entryPrice);
+    book(p, g);
+    const net = p.realizedUsd + g + p.fundingUsd - p.costUsd;
+    state.positions = state.positions.filter((x) => x !== p);
+    state.closedCount++;
+    if (net > 0) state.wins++;
+    state.closedTrades.unshift({
+      id: state.closedCount, sleeve: p.sleeve, symbol: p.symbol, side: p.qty > 0 ? 'LONG' : 'SHORT', openedAt: p.openedAt, closedAt: now, reason,
+      entryPrice: p.entryPrice, exitPrice: p.currentPrice, movePct: round((p.currentPrice / p.entryPrice - 1) * 100, 2),
+      netUsd: round(net, 4), costUsd: round(p.costUsd, 4), fundingUsd: round(p.fundingUsd, 4)
+    });
+    if (state.closedTrades.length > 1000) state.closedTrades.length = 1000;
+    return cost;
+  }
+
+  /** targetNotional işaretlidir. Yön değişimi çağırandan önce closePosition ile yapılır. */
+  function setPosition(sleeve, sym, targetNotional, price, meta, now) {
+    let p = state.positions.find((x) => x.sleeve === sleeve && x.symbol === sym);
+    if (!p) {
+      p = { sleeve, symbol: sym, qty: 0, entryPrice: price, currentPrice: price, openedAt: now, fundedThrough: now, costUsd: 0, fundingUsd: 0, realizedUsd: 0 };
+      state.positions.push(p);
+    }
+    p.currentPrice = price;
+    const dq = targetNotional / price - p.qty;
+    const cost = charge(p, dq * price);
+    if (dq * Math.sign(targetNotional) > 0) p.entryPrice = (p.entryPrice * p.qty + price * dq) / (p.qty + dq);
+    else { const g = -dq * (price - p.entryPrice); p.realizedUsd += g; book(p, g); }
+    p.qty += dq;
+    Object.assign(p, meta);
+    return cost;
+  }
+
+  function applyPrices(prices) {
+    for (const p of state.positions) if (prices.has(p.symbol)) p.currentPrice = prices.get(p.symbol);
+    if (prices.has('BTCUSDT')) state.btcPrice = prices.get('BTCUSDT');
+    markEquity();
+    if (!state.positions.length || state.equity > CFG.liquidationBuffer * grossOf(state.positions)) return;
+    const now = clock();
+    for (const p of [...state.positions]) closePosition(p, 'Likidasyon', now);
+    state.cash = Math.max(0, state.cash);
+    state.liquidatedAt = now;
+    markEquity();
+    log(`Kasa pozisyonları taşıyamadı, hepsi kapatıldı. Kalan: $${state.equity.toFixed(2)}`, 'RISK');
+    persist();
+  }
+
+  // ---- Veri ----
+  async function fetchMany(syms, load) {
+    const got = new Map(), missing = [];
+    for (let i = 0; i < syms.length; i += 5) {
+      await Promise.all(syms.slice(i, i + 5).map(async (s) => {
+        const d = await load(s);
+        if (d) got.set(s, d); else missing.push(s);
+      }));
+      if (i + 5 < syms.length) await pause(250); // Diğer motorların Binance limitini zorlamamak için
+    }
+    return { got, missing };
+  }
+
+  const daily = (today) => async (sym) => {
+    const rows = await fetchBinance(`/fapi/v1/klines?symbol=${sym}&interval=1d&limit=${trend.CFG.klineLimit}&endTime=${today - 1}`);
+    return Array.isArray(rows) ? trend.toDaily(rows) : null;
+  };
+  const bars4h = (end) => async (sym) => {
+    const rows = await fetchBinance(`/fapi/v1/klines?symbol=${sym}&interval=4h&limit=${CFG.lookbackBars + 6}&endTime=${end - 1}`);
+    return Array.isArray(rows) ? toBars(rows) : null;
+  };
+
+  async function fetchTradable() {
+    const info = await fetchBinance('/fapi/v1/exchangeInfo');
+    if (!info || !Array.isArray(info.symbols) || info.symbols.length < 20) return null;
+    const set = new Set(info.symbols
+      .filter((s) => s && s.status === 'TRADING' && s.contractType === 'PERPETUAL' && s.underlyingType === 'COIN'
+        && /^[A-Z0-9]{2,16}USDT$/.test(s.symbol) && !(isExcludedSymbol && isExcludedSymbol(s.symbol)))
+      .map((s) => s.symbol));
+    return set.has('BTCUSDT') ? set : null;
+  }
+
+  /** İşlem gören coinler, hacme göre sıralı. Yedek/kısa liste gelirse null (yanlış seçim yapmaktansa bekle). */
+  async function fetchVolumes(tradable) {
+    const rows = await fetchBinance('/fapi/v1/ticker/24hr');
+    if (!Array.isArray(rows)) return null;
+    const list = rows.filter((t) => t && tradable.has(t.symbol)).map((t) => ({ sym: t.symbol, vol: num(t.quoteVolume) })).sort((a, b) => b.vol - a.vol);
+    return list.length >= tradable.size * 0.8 ? list : null;
+  }
+
+  async function fetchPrices() {
+    const rows = await fetchBinance('/fapi/v1/ticker/price');
+    if (!Array.isArray(rows) || rows.length === 0) return null;
+    const m = new Map();
+    for (const r of rows) { const p = num(r && r.price); if (p > 0) m.set(r.symbol, p); }
+    return m;
+  }
+
+  /** Gerçekleşmiş funding ödemelerini işler; kaçanları da yakalar. LONG öder, SHORT alır (oran artıysa). */
+  async function settleFunding() {
+    const { missing } = await fetchMany([...new Set(state.positions.map((p) => p.symbol))], async (sym) => {
+      const mine = state.positions.filter((p) => p.symbol === sym);
+      for (let page = 0; page < 10; page++) {
+        const start = Math.min(...mine.map((p) => p.fundedThrough)) + 1;
+        const rows = await fetchBinance(`/fapi/v1/fundingRate?symbol=${sym}&startTime=${start}&limit=100`);
+        if (!Array.isArray(rows)) return null;
+        for (const r of rows) {
+          const t = num(r.fundingTime);
+          if (r.symbol !== sym || t > clock()) continue;
+          for (const p of mine) {
+            if (t <= p.fundedThrough) continue;
+            const usd = -p.qty * (num(r.markPrice) || p.currentPrice) * num(r.fundingRate);
+            p.fundingUsd += usd; p.fundedThrough = t; state.totalFundingUsd += usd;
+            book(p, usd);
+          }
+        }
+        if (rows.length < 100) break;
+      }
+      return true;
+    });
+    state.fundingMissing = missing.length > 0;
+    markEquity();
+    return !state.fundingMissing;
+  }
+
+  // ---- Kararlar ----
+  /** İki parçanın ortak yolu: veri tamamsa hedefleri uygular, eksikse hiçbir pozisyona dokunmaz. */
+  async function decide(sleeve, key, plan) {
+    const sl = state.sleeves[sleeve];
+    const fail = (msg) => {
+      sl.attempts++; sl.nextAttemptAt = clock() + 5 * 60000; sl.error = msg;
+      log(`${NAMES[sleeve]}: ${msg} — 5 dk sonra tekrar denenecek (${sl.attempts}. deneme)`, sl.attempts === 1 ? 'WARN' : 'INFO');
+    };
+    try {
+      const lenient = sl.attempts >= CFG.maxAttempts;
+      const tradable = await fetchTradable();
+      if (!tradable) return fail('Kontrat listesi alınamadı');
+      const p = await plan(tradable, lenient);
+      if (p.error) return fail(p.error);
+      const prices = await fetchPrices();
+      if (!prices) return fail('Fiyat listesi alınamadı');
+      if (!(await settleFunding()) && !lenient) { persist(); return fail('Funding kayıtları eksik'); }
+
+      // ---- Buradan sonrası eşzamanlı (await yok): karar ya tamamen uygulanır ya hiç ----
+      const now = clock();
+      applyPrices(prices);
+      if (state.liquidatedAt) return;
+      const targets = p.targets(prices);
+      if (!targets) return fail('Yeterli puanlanan coin yok');
+      apply(sleeve, key, targets, p, tradable, prices, now);
+    } catch (e) {
+      fail(`Beklenmeyen hata: ${e && e.message ? e.message : e}`);
+    }
+  }
+
+  function apply(sleeve, key, targets, p, tradable, prices, now) {
+    const eq = state.equity, opened = [], closed = [], resized = [];
+    let cost = 0;
+    const want = new Map(targets.filter((t) => tradable.has(t.sym) && prices.has(t.sym)).map((t) => [t.sym, t]));
+    for (const x of state.positions.filter((y) => y.sleeve === sleeve)) {
+      const t = want.get(x.symbol);
+      if (t && t.side === Math.sign(x.qty)) continue;
+      if (!t && p.keep && p.keep.has(x.symbol) && tradable.has(x.symbol)) continue; // verisi gelmeyen trend coini olduğu gibi kalsın
+      cost += closePosition(x, !tradable.has(x.symbol) ? 'İşleme kapandı' : t ? 'Yön değişti' : p.why(x.symbol), now);
+      closed.push(x.symbol);
+    }
+    for (const t of want.values()) {
+      const x = state.positions.find((y) => y.sleeve === sleeve && y.symbol === t.sym), price = prices.get(t.sym);
+      const w = t.w * LEG, cur = x ? Math.abs(x.qty * price) / eq : 0;
+      const meta = { targetPct: round(w * 100, 2), signalPct: round(t.signalPct, 1) };
+      if (x && Math.abs(w - cur) <= p.band * w) { Object.assign(x, meta); continue; }
+      cost += setPosition(sleeve, t.sym, t.side * w * eq, price, meta, now);
+      (x ? resized : opened).push(t.sym);
+    }
+    markEquity();
+    if (p.commit) p.commit();
+    if (!state.btcStartPrice) state.btcStartPrice = prices.get('BTCUSDT') || 0;
+    Object.assign(state.sleeves[sleeve], { key, attempts: 0, nextAttemptAt: 0, error: null });
+    const gross = round(grossOf(state.positions) / state.equity, 2);
+    state.decisions.unshift({ sleeve, time: trDateTime(now), delayMin: Math.round((now - key) / 60000), opened, closed, resized: resized.length, costUsd: round(cost, 4), equity: round(state.equity, 3), gross });
+    if (state.decisions.length > 400) state.decisions.length = 400;
+    if (sleeve === 'TREND') {
+      state.snapshots.unshift({ day: new Date(key).toISOString().slice(0, 10), equity: round(state.equity, 3), btc: prices.get('BTCUSDT') });
+      if (state.snapshots.length > 800) state.snapshots.length = 800;
+    }
+    log(`${NAMES[sleeve]} kararı: ${opened.length} açıldı, ${closed.length} kapandı, ${resized.length} ayarlandı · büyüklük ${gross}x · kasa $${state.equity.toFixed(2)}`, 'TRADE');
+    persist();
+  }
+
+  const planTrend = (today) => async (tradable, lenient) => {
+    const last = today - DAY, month = monthStart(today), load = daily(today);
+    let universe = state.universe, r;
+    const fresh = state.universeMonth !== month || universe.length === 0;
+    if (fresh) {
+      const vols = await fetchVolumes(tradable);
+      if (!vols) return { error: 'Hacim listesi eksik' };
+      r = await fetchMany(vols.slice(0, trend.CFG.prefilterCount).map((x) => x.sym), load);
+    } else r = await fetchMany(universe.filter((s) => tradable.has(s)), load);
+    if (r.missing.length && !lenient) return { error: `${r.missing.length} coinin günlük mumu alınamadı` };
+    if (fresh) universe = trend.pickUniverse(r.got, month);
+    if (!universe.length) return { error: 'Evren oluşturulamadı' };
+    const btcDaily = r.got.get('BTCUSDT') || await load('BTCUSDT');
+    const btc = btcDaily && trend.btcFilter(btcDaily, last);
+    if (!btc) return { error: 'BTC günlük mumları eksik' }; // Filtre bilinmeden asla işlem yapılmaz
+    const stale = universe.filter((s) => r.got.has(s) && !r.got.get(s).has(last));
+    if (stale.length && !lenient) return { error: `${stale.length} coinde dünün mumu henüz yok` };
+    return {
+      band: trend.CFG.rebalanceBand,
+      keep: btc.ok ? new Set([...r.missing, ...stale]) : null,
+      why: (s) => (!btc.ok ? 'BTC 100 gün ort. altında' : !universe.includes(s) ? 'Evrenden çıktı' : '30 günlük getiri eksiye döndü'),
+      targets: () => {
+        const t = trend.computeTargets(r.got, universe, last, btc.ok), gross = t.reduce((a, x) => a + x.w, 0);
+        return t.map((x) => ({ sym: x.sym, side: 1, w: x.w / Math.max(1, gross), signalPct: x.mom * 100 }));
+      },
+      commit: () => { state.universe = universe; state.universeMonth = month; state.btc = btc; }
+    };
+  };
+
+  const planBasket = async (tradable, lenient) => {
+    const end = Math.floor(clock() / H4) * H4; // kapanmış son 4s mumun bitişi
+    const vols = await fetchVolumes(tradable);
+    if (!vols) return { error: 'Hacim listesi eksik' };
+    const prev = new Map(state.positions.filter((p) => p.sleeve === 'SEPET').map((p) => [p.symbol, Math.sign(p.qty)]));
+    // Kesin hacim şartı 4s mumlardan hesaplanır; burada yalnızca açıkça küçük coinler elenir
+    const cands = vols.filter((x) => x.vol >= CFG.minVolUsd * 0.7 && !CFG.majors.includes(x.sym)).slice(0, CFG.maxCandidates + 20).map((x) => x.sym);
+    const syms = [...new Set([...cands, ...[...prev.keys()].filter((s) => tradable.has(s))])];
+    const prem = await fetchBinance('/fapi/v1/premiumIndex');
+    if (!Array.isArray(prem) && !lenient) return { error: 'Funding oranları alınamadı' };
+    const rates = new Map((Array.isArray(prem) ? prem : []).map((x) => [x.symbol, num(x.lastFundingRate)]));
+    const { got, missing } = await fetchMany(syms, bars4h(end));
+    const absent = missing.length + [...got.values()].filter((b) => !b.has(end - H4)).length;
+    // Uzun kesintide bile en çok %10 eksik kabul edilir; yarım listeyle sepet kurulmaz
+    if (absent > (lenient ? syms.length * 0.1 : 0)) return { error: `${absent} coinin 4 saatlik mumu eksik` };
+    return {
+      band: 0,
+      why: () => 'Sıralamadan çıktı',
+      targets: (prices) => {
+        const picked = pickBasket([...got].map(([sym, bars]) => ({ sym, bars, price: prices.get(sym) || 0, funding: rates.get(sym) || 0 })), prev, end);
+        return picked && picked.map((x) => ({ ...x, signalPct: x.ret14 }));
+      }
+    };
+  };
+
+  /** server.js bunu 30 sn'de bir çağırır */
+  async function tick() {
+    if (busy || state.liquidatedAt) return;
+    busy = true;
+    try {
+      const due = (sleeve, key, waitMs) => { const now = clock(), s = state.sleeves[sleeve]; return s.key !== key && now - key >= waitMs && now >= s.nextAttemptAt; };
+      // Trend, diğer trend sekmesiyle aynı anda Binance'e yüklenmesin diye 3 dk bekler
+      const today = dayStart(clock());
+      if (due('TREND', today, 180000)) await decide('TREND', today, planTrend(today));
+      const slot = basketSlot(clock());
+      if (!state.liquidatedAt && due('SEPET', slot, 60000)) await decide('SEPET', slot, planBasket);
+
+      if (!state.positions.length && !state.btcStartPrice) return;
+      const prices = await fetchPrices();
+      if (prices) applyPrices(prices);
+      if (state.positions.length && clock() >= state.nextFundingCheckAt) {
+        state.nextFundingCheckAt = clock() + 30 * 60000;
+        const before = state.totalFundingUsd;
+        await settleFunding();
+        if (state.totalFundingUsd !== before) persist();
+      }
+    } catch (e) {
+      log(`Beklenmeyen hata: ${e && e.message ? e.message : e}`, 'WARN');
+    } finally {
+      busy = false;
+    }
+  }
+
+  /** Salt okunur: durumu değiştirmez */
+  function getPublicStatus() {
+    const now = clock(), eq = state.equity, ps = state.positions;
+    const legPnl = (k) => round(state.sleeves[k].cash + openPnl(ps.filter((p) => p.sleeve === k)), 2);
+    const next = (k, key, waitMs) => trDateTime(state.sleeves[k].key === key ? key + DAY + waitMs : Math.max(now, state.sleeves[k].nextAttemptAt));
+    const errors = Object.keys(NAMES).filter((k) => state.sleeves[k].error).map((k) => `${NAMES[k]}: ${state.sleeves[k].error}`);
+    if (state.fundingMissing) errors.push('Funding kayıtları alınamıyor; kasa henüz funding düşülmemiş hâliyle görünüyor');
+    if (state.liquidatedAt) errors.unshift(`Kasa battı (${trDateTime(state.liquidatedAt)}); sistem durdu`);
+    const long = grossOf(ps.filter((p) => p.qty > 0)), short = grossOf(ps.filter((p) => p.qty < 0)), ratio = (v) => (eq > 0 ? round(v / eq, 2) : 0);
+    return {
+      ok: true, config: CFG, startedStr: trDateTime(state.startedAt), daysRunning: Math.floor((now - state.startedAt) / DAY),
+      nextTrendStr: next('TREND', dayStart(now), 180000), nextBasketStr: next('SEPET', basketSlot(now), 60000),
+      lastError: errors.length ? errors.join(' · ') : null, btc: state.btc, universe: state.universe,
+      stats: {
+        equity: round(eq, 2), pnlUsd: round(eq - CFG.initialBalance, 2), roiPct: round((eq / CFG.initialBalance - 1) * 100, 2),
+        peakEquity: round(state.peakEquity, 2), currentDdPct: round((1 - eq / state.peakEquity) * 100, 2), maxDdPct: round(state.maxDrawdownPct, 2),
+        btcHoldPct: state.btcStartPrice > 0 ? round((state.btcPrice / state.btcStartPrice - 1) * 100, 2) : 0,
+        trendUsd: legPnl('TREND'), basketUsd: legPnl('SEPET'),
+        grossX: ratio(long + short), longX: ratio(long), shortX: ratio(short),
+        totalCostUsd: round(state.totalCostUsd, 3), totalFundingUsd: round(state.totalFundingUsd, 3),
+        openCount: ps.length, closedCount: state.closedCount, wins: state.wins
+      },
+      positions: ps.map((p) => ({
+        sleeve: p.sleeve, symbol: p.symbol, side: p.qty > 0 ? 'LONG' : 'SHORT', entryPrice: p.entryPrice, currentPrice: p.currentPrice, openedAt: trDateTime(p.openedAt),
+        notional: round(Math.abs(p.qty) * p.currentPrice, 2), signalPct: p.signalPct, movePct: round((p.currentPrice / p.entryPrice - 1) * 100, 2),
+        netUsd: round(p.realizedUsd + p.qty * (p.currentPrice - p.entryPrice) + p.fundingUsd - p.costUsd, 3), fundingUsd: round(p.fundingUsd, 4)
+      })).sort((a, b) => a.sleeve.localeCompare(b.sleeve) || a.side.localeCompare(b.side) || b.notional - a.notional),
+      closedTrades: state.closedTrades.slice(0, 60).map((t) => ({ ...t, closedAt: trDateTime(t.closedAt) })),
+      decisions: state.decisions.slice(0, 40), logs: state.logs.slice(0, 20)
+    };
+  }
+
+  function buildCsvExport() {
+    const L = ['\uFEFFTip;Tarih;Parça;Koin;Yön;Giriş;Çıkış;Hareket (%);Net ($);Masraf ($);Funding ($);Kasa ($);BTC;Açıklama'];
+    for (const s of state.snapshots) L.push(['GÜN', s.day, '', '', '', '', '', '', '', '', '', s.equity, s.btc, ''].join(';'));
+    for (const t of state.closedTrades) L.push(['İŞLEM', `"${trDateTime(t.closedAt)}"`, t.sleeve, t.symbol, t.side, t.entryPrice, t.exitPrice, t.movePct, t.netUsd, t.costUsd, t.fundingUsd, '', '', `"${t.reason}"`].join(';'));
+    for (const d of state.decisions) L.push(['KARAR', `"${d.time}"`, d.sleeve, '', '', '', '', '', '', d.costUsd, '', d.equity, '', `"büyüklük ${d.gross}x | açılan: ${d.opened.join(' ')} | kapanan: ${d.closed.join(' ')} | ayarlanan: ${d.resized}"`].join(';'));
+    return L.join('\n') + '\n';
+  }
+
+  return { init, exportState, importState, tick, getPublicStatus, buildCsvExport };
+}
+
+module.exports = { createLeveragedComboLab, pickBasket, CFG };
