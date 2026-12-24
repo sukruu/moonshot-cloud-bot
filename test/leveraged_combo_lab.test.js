@@ -5,41 +5,7 @@ const os = require('os');
 const path = require('path');
 const { createLeveragedComboLab, pickBasket, CFG } = require('../leveraged_combo_lab');
 
-const H4 = 4 * 3600000, DAY = 86400000;
-const D0 = Date.UTC(2026, 5, 10); // 10 Haziran 2026 00:00 UTC
-const T_TREND = D0 + 4 * 60000, T_BASKET = D0 + 16 * 3600000 + 2 * 60000;
-
-/** Sahte Binance: BTC, ETH + 24 yükselen (UP) + 24 düşen (DN) coin. Numara büyüdükçe hareket yavaşlar. */
-function market({ btcUp = true } = {}) {
-  const syms = ['BTCUSDT', 'ETHUSDT', ...Array.from({ length: 24 }, (_, i) => `UP${i}USDT`), ...Array.from({ length: 24 }, (_, i) => `DN${i}USDT`)];
-  const m = { btcUp, syms, down: new Set(), delisted: new Set(), funding: [], premium: {}, jump: {}, volume: {}, calls: [] };
-  m.price = (s, t) => {
-    const n = (t - D0) / DAY, k = Number((s.match(/\d+/) || [0])[0]);
-    const drift = s === 'BTCUSDT' ? (m.btcUp ? 0.004 : -0.004) : s === 'ETHUSDT' ? 0.002 : (s.startsWith('UP') ? 1 : -1) * (0.012 - k * 0.0004);
-    return 100 * Math.exp(drift * n + 0.02 * Math.sin(n * 5.3 + k)) * (m.jump[s] || 1);
-  };
-  m.fetch = (clock) => async (url) => {
-    m.calls.push(url);
-    const q = new URLSearchParams(url.split('?')[1] || ''), s = q.get('symbol');
-    if ([...m.down].some((k) => url.includes(k))) return null;
-    if (url.includes('exchangeInfo')) return { symbols: [...syms.map((x) => ({ symbol: x, status: m.delisted.has(x) ? 'SETTLING' : 'TRADING', contractType: 'PERPETUAL', underlyingType: 'COIN' })), { symbol: 'TSLAUSDT', status: 'TRADING', contractType: 'PERPETUAL', underlyingType: 'EQUITY' }] };
-    if (url.includes('ticker/24hr')) return [...syms, 'TSLAUSDT'].map((x) => ({ symbol: x, quoteVolume: String(m.volume[x] || 9e7) }));
-    if (url.includes('ticker/price')) return syms.map((x) => ({ symbol: x, price: String(m.price(x, clock())) }));
-    if (url.includes('premiumIndex')) return syms.map((x) => ({ symbol: x, lastFundingRate: String(m.premium[x] || 0.0001) }));
-    if (url.includes('fundingRate')) return m.funding.filter((f) => f.symbol === s && f.fundingTime >= Number(q.get('startTime')));
-    if (url.includes('klines')) {
-      const step = q.get('interval') === '4h' ? H4 : DAY, end = Number(q.get('endTime')), rows = [];
-      const vol = (m.volume[s] || 9e7) * (step / DAY);
-      for (let t = Math.floor(end / step) * step - (Number(q.get('limit')) - 1) * step; t <= end; t += step) {
-        const o = m.price(s, t), c = m.price(s, t + step);
-        rows.push([t, String(o), String(Math.max(o, c) * 1.01), String(Math.min(o, c) * 0.99), String(c), 0, t + step - 1, String(vol)]);
-      }
-      return rows;
-    }
-    throw new Error('beklenmeyen istek ' + url);
-  };
-  return m;
-}
+const { H4, DAY, D0, T_TREND, T_BASKET, market } = require('./fake_market');
 
 function lab(m, startMs) {
   const t = { now: startMs }, dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'combo-'));
@@ -200,4 +166,26 @@ test('yeniden başlatınca ve bulut yedeğinden durum aynen döner; bozuk yedek 
 
 test('durum okumak ve CSV almak hiçbir şeyi değiştirmez', async () => {
   const { L } = lab(market(), T_BASKET); await L.tick(); const a = JSON.stringify(L.exportState()); L.getPublicStatus(); assert.match(L.buildCsvExport(), /SEPET/); assert.equal(JSON.stringify(L.exportState()), a);
+});
+
+test('ayarlanabilir sepet: 8 long + 8 short kurar, sıralaması ilk 13 dışına çıkanı bırakır', async () => {
+  const t = { now: T_BASKET }, m = market({ btcUp: false }), dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'combo8-'));
+  const L = createLeveragedComboLab({ dataDir, fetchBinance: m.fetch(() => t.now), now: () => t.now, pause: async () => {}, stateFile: 'baska.json', config: { kTop: 8, bufferRank: 13 } });
+  await L.tick();
+  const b = of(L, 'SEPET');
+  assert.equal(b.filter((p) => p.qty > 0).length, 8); assert.equal(b.filter((p) => p.qty < 0).length, 8);
+  near(size(b), 100, 0.05, 'sepet büyüklüğü yine kasanın 1 katı');
+  assert.deepEqual(fs.readdirSync(dataDir), ['baska.json']);
+  assert.equal(CFG.kTop, 15); // Kombi sekmesinin ayarı değişmez
+});
+
+test('kasa verilmeden açılan motor karar vermez; start() ile verilen kasadan başlar', async () => {
+  const t = { now: T_BASKET }, m = market({ btcUp: false }), dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'combo0-'));
+  const L = createLeveragedComboLab({ dataDir, fetchBinance: m.fetch(() => t.now), now: () => t.now, pause: async () => {}, config: { initialBalance: 0 } });
+  await L.tick();
+  assert.equal(m.calls.length, 0); assert.equal(L.account().started, false);
+  L.start(132.38); await L.tick();
+  near(size(of(L, 'SEPET')), 132.38, 0.05, 'sepet');
+  const s = L.getPublicStatus().stats;
+  near(s.pnlUsd, s.equity - 132.38, 0.011, 'kâr başlangıç kasasına göre');
 });

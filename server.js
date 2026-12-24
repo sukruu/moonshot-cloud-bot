@@ -68,6 +68,27 @@ try {
   console.error('Kombi 2x modülü yüklenemedi:', e && e.message);
 }
 
+// 📡 1. sekmenin motoru: 8 long + 8 short sepet + trend (kurallar main_engine.js içinde).
+// Eski 15 dakikalık motor (scanLoop, fastRiskLoop) 24.12.2026'dan beri çalıştırılmıyor; kodu duruyor.
+const { createMainEngine } = require('./main_engine');
+const mainEngine = createMainEngine({
+  dataDir: DATA_DIR,
+  fetchBinance: (u) => fetchBinance(u),
+  isExcludedSymbol: (s) => NON_CRYPTO_OR_STABLE_EXACT.has(s),
+  addMainLog: (m, t) => addLog(m, t),
+  host: {
+    getBalance: () => balance,
+    setBalance: (v) => { balance = v; },
+    closeLegacyPositions: () => closeLegacyPositions(),
+    addTrade: (t) => addMainTrade(t),
+    onDecision: (d) => notifyMainDecision(d),
+    save: () => {
+      try { fs.writeFileSync(HISTORY_FILE, JSON.stringify(history.slice(0, 500), null, 2), 'utf8'); } catch (e) {}
+      persistState();
+    }
+  }
+});
+
 // --- EKRAN 1 BİREBİR AYARLARI (MARSCOIN V11.6 SHIELD-15M PRO — GERÇEK BİNANCE 15M · 2.2R TP · 60DK ZARAR SOĞUMA · BTC 15M/24S KALKANI · NO-BE RUNNER · GİST BULUT YEDEK) ---
 let CONFIG = {
   initialBalance: 100.0,     // Bakiye 100 Dolar
@@ -168,27 +189,6 @@ function applyCircuitBreaker() {
   }
 }
 
-function engineSnapshot() {
-  return {
-    mode: DYNAMIC.mode,
-    circuit: circuitOn,
-    circuitRecoveryArmed,
-    circuitRiskMult: getCircuitRiskMult(),
-    liveSlots: CONFIG.maxSlots,
-    liveMargin: CONFIG.marginPerTrade,
-    userSlots: userRisk.maxSlots,
-    userMargin: userRisk.marginPerTrade,
-    gates: {
-      entry: 'V12.0 Clean Trend · 2 Motor: Balina SHORT (Ayı, No-BE) + VOL_BO LONG (2×ATR) · BB_MR KAPALI · Max 5 Slot · Dürüst Taker',
-      book: 'defter fiyatı (taker %0.05)',
-      judge: 'açık',
-      flow: 'V12.0 Trend + BTC 15m/24s + Funding (≤-%0.10) + Max 5 Slot (2/mum) + DD Kalkanı (-%45 ➔ %50)',
-      freqai: 'kapalı',
-      funding: 'açık (Short ≤ -%0.10 kalkan)',
-      team: 'kapalı'
-    }
-  };
-}
 
 // ŞAMPİYON ÖNCELİKLİ KOİNLER (Ekran 1 VIP Listesi - En Yüksek Hacim ve Volatilite Roketleri)
 const DEFAULT_VIP_TARGETS = {
@@ -451,21 +451,6 @@ function loadSettings() {
     if (isOldLegacy) saveSettings();
     settingsCustomized = true;
   } catch (e) {}
-}
-
-function getSettingsPayload() {
-  return {
-    slots: userRisk.maxSlots, 
-    margin: CONFIG.marginPerTrade,
-    userMargin: userRisk.marginPerTrade, 
-    riskPct: CONFIG.riskPct,
-    lev: CONFIG.leverage,
-    sl: CONFIG.slPct, 
-    be: CONFIG.bePct, 
-    moon: CONFIG.moonPct, 
-    tp1: CONFIG.tp1Pct,
-    tp2: CONFIG.tp2Pct
-  };
 }
 
 // 🔔 MOBİL BİLDİRİM MOTORU (ntfy Push + CallMeBot WhatsApp — Render Env + Kalıcı Varsayılan)
@@ -731,7 +716,7 @@ function notifyTradeClosed(trade) {
     `📍 Fiyat: $${formatWaPrice(trade.entryPrice)} ➔ $${formatWaPrice(trade.exitPrice)}`,
     `📈 Zirve (MFE): +%${Number(trade.mfe || 0).toFixed(2)} · Süre: ${trade.durationMin || 0} dk`,
     `🏁 Neden: ${reasonShort}`,
-    `💰 Güncel Kasa: $${st.balance} (${st.totalTrades} işlem · %${st.winRate} WR)`
+    `💰 Güncel Kasa: ${st.equity} (${st.totalTrades} işlem · %${st.winRate} WR)`
   ];
 
   if (hasNtfy) {
@@ -752,6 +737,16 @@ function notifyTradeClosed(trade) {
     ].join('\n');
     sendWhatsAppMessage(msg).catch(() => {});
   }
+}
+
+/** 1. sekmenin günlük kararını tek mesajda bildirir (karar başına onlarca ayrı mesaj gitmesin) */
+function notifyMainDecision(d) {
+  if (!whatsappCfg.enabled || (!whatsappCfg.onClose && !whatsappCfg.onOpen) || d.opened.length + d.closed.length === 0) return;
+  const names = (a) => (a.length ? a.map(s => s.replace('USDT', '')).join(', ') : '-');
+  const title = `📡 1. sekme ${d.sleeve === 'TREND' ? 'trend' : 'sepet'} kararı: ${d.opened.length} açıldı, ${d.closed.length} kapandı`;
+  const message = [`Açılan: ${names(d.opened)}`, `Kapanan: ${names(d.closed)}`, `💰 Kasa: $${d.equity.toFixed(2)} · Büyüklük: ${d.gross}x`].join('\n');
+  if (whatsappCfg.ntfyTopic) sendNtfyNotification({ title, message, priority: 3, tags: ['bar_chart'] }).catch(() => {});
+  if (whatsappCfg.phone && whatsappCfg.apiKey) sendWhatsAppMessage(`${title}\n${message}`).catch(() => {});
 }
 
 function notifyTradeOpened(pos) {
@@ -834,6 +829,7 @@ function initStorage() {
     try { retiredBasket = JSON.parse(fs.readFileSync(RETIRED_BASKET_FILE, 'utf8')); } catch (e) {}
     if (trendLab) trendLab.init();
     if (comboLab) comboLab.init();
+    mainEngine.init();
   } catch (err) {
     addLog(`Dosya okuma: ${err.message}`, 'WARN');
   }
@@ -1022,6 +1018,7 @@ function buildCloudBackupPayload() {
     neutralBasket: retiredBasket,
     trendLab: trendLab ? trendLab.exportState() : null,
     comboLab: comboLab ? comboLab.exportState() : null,
+    mainEngine: mainEngine.exportState(),
     history: history.slice(0, 500)
   };
 }
@@ -1030,7 +1027,7 @@ async function pushToCloudVault(forceEmpty = false) {
   const cfg = getCloudVaultConfig();
   if (!cfg.enabled || cloudVaultState.bootRestoring) return { ok: false, skipped: true };
   const nbHasData = Boolean(retiredBasket && retiredBasket.rebalanceCount > 0);
-  const isEmptyFresh = !nbHasData && history.length === 0 && activePositions.length === 0 && Math.abs(balance - (CONFIG.initialBalance || 100)) < 0.01;
+  const isEmptyFresh = !nbHasData && history.length === 0 && mainEngine.getStatus().positions.length === 0 && Math.abs(balance - (CONFIG.initialBalance || 100)) < 0.01;
   if (isEmptyFresh && !forceEmpty) return { ok: false, skipped: true, reason: 'empty_guard' };
   if (cloudVaultState.inFlight) {
     cloudVaultState.pending = true;
@@ -1157,6 +1154,7 @@ async function restoreFromCloudVault() {
       const activeTpPnl = activePositions.reduce((acc, p) => acc + (p.tp1Pnl || 0) + (p.tp2Pnl || 0), 0);
       balance = CONFIG.initialBalance + totalPnl + activeTpPnl;
     }
+    if (body.mainEngine) mainEngine.importState(body.mainEngine);
     rebuildCoinLossHistory();
     try { fs.writeFileSync(HISTORY_FILE, JSON.stringify(history.slice(0, 500), null, 2), 'utf8'); } catch (e) {}
     rewriteCsvFile();
@@ -1164,10 +1162,9 @@ async function restoreFromCloudVault() {
       fs.writeFileSync(STATE_FILE, JSON.stringify({ balance, activePositions, coinCooldowns, coinLossCount, dailyArchive, circuitRecoveryArmed, resetEpoch, savedAt: Date.now() }, null, 2), 'utf8');
     } catch (e) {}
     try { runCourtSession(); } catch (e) {}
-    applyCircuitBreaker();
     cloudVaultState.lastPullAt = Date.now();
     cloudVaultState.lastError = null;
-    addLog(`☁️ [BULUT YEDEK KURTARILDI]: $${balance.toFixed(2)} Bakiye · ${history.length} İşlem · ${activePositions.length} Açık Pozisyon otomatik yüklendi!`, 'RESTORE');
+    addLog(`☁️ [BULUT YEDEK KURTARILDI]: $${balance.toFixed(2)} Bakiye · ${history.length} İşlem · ${activePositions.length + mainEngine.getStatus().positions.length} Açık Pozisyon otomatik yüklendi!`, 'RESTORE');
     return { ok: true, balance, restored: history.length, restoredPositions: activePositions.length };
   } catch (err) {
     cloudVaultState.lastError = err && err.message ? err.message : String(err);
@@ -4520,6 +4517,39 @@ function closeTrade(pos, exitReason) {
   notifyTradeClosed(tradeRecord);
 }
 
+/** 1. sekmenin yeni motorundan kapanan işlem: geçmişe ve CSV'ye yazılır, 500'ü aşan en eski kayıt günlük arşive geçer */
+function addMainTrade(t) {
+  const record = {
+    id: (history.length > 0 ? Math.max(...history.map(h => h.id || 0)) : 0) + 1,
+    time: trTime(t.closeTimeMs), dateFullStr: trDateTime(t.closeTimeMs), entryTimeStr: trDateTime(t.entryTimeMs), ...t
+  };
+  history.unshift(record);
+  if (history.length > 500) archiveEvictedTrade(history.pop());
+  appendTradeToCsv(record);
+}
+
+/** Motor değişirken eski 15 dk motordan açık kalan işlemleri güncel fiyattan kapatır. Fiyatı gelmeyen kalırsa false. */
+async function closeLegacyPositions() {
+  if (activePositions.length === 0) return true;
+  const rows = await fetchBinance('/fapi/v1/ticker/price');
+  const prices = new Map((Array.isArray(rows) ? rows : []).map(r => [r.symbol, Number(r.price)]));
+  for (const pos of [...activePositions]) {
+    const price = prices.get(pos.symbol);
+    if (!(price > 0)) continue;
+    const nominal = pos.margin * pos.leverage;
+    pos.currentPrice = price;
+    pos.grossPnl = nominal * (price / pos.entryPrice - 1) * (pos.side === 'LONG' ? 1 : -1);
+    pos.feeUsd = nominal * 2 * CONFIG.feeRate;
+    pos.slipUsd = 0;
+    pos.pnl = pos.grossPnl - pos.feeUsd;
+    pos.roi = (pos.pnl / pos.margin) * 100;
+    activePositions = activePositions.filter(p => p !== pos);
+    closeTrade(pos, '🔁 Motor değişti');
+  }
+  persistState();
+  return activePositions.length === 0;
+}
+
 // 4. HTML VE WEBSİTESİ (BİREBİR EKRAN 1 TASARIMI)
 function getStats(dailyListOverride = null) {
   const dailyList = Array.isArray(dailyListOverride) ? dailyListOverride : buildDailySummary(history);
@@ -4538,6 +4568,8 @@ function getStats(dailyListOverride = null) {
   const initBal = Number(CONFIG.initialBalance) || 100;
   const totalRoi = initBal > 0 ? ((totalPnl / initBal) * 100) : 0;
 
+  const engine = mainEngine.getStatus();
+  const equity = balance + engine.openPnl;
   const peak = getPeakBalance();
   const ddPct = peak > 0 ? (((peak - balance) / peak) * 100).toFixed(1) : "0.0";
 
@@ -4559,6 +4591,10 @@ function getStats(dailyListOverride = null) {
 
   return {
     balance: balance.toFixed(2),
+    equity: equity.toFixed(2),
+    openPnl: engine.openPnl.toFixed(2),
+    equityPnl: (equity - initBal).toFixed(2),
+    equityRoi: ((equity / initBal - 1) * 100).toFixed(2),
     peakBalance: peak.toFixed(2),
     drawdownPct: ddPct,
     mode: DYNAMIC.mode || 'HIZLI_VUR_KAC',
@@ -4589,8 +4625,8 @@ function getStats(dailyListOverride = null) {
     bestDayDate: bestDay ? bestDay.day : '-',
     worstDayUsd: worstDay ? worstDay.netPnl.toFixed(2) : '0.00',
     worstDayDate: worstDay ? worstDay.day : '-',
-    botActive: isBotActive,
-    activeCount: activePositions.length,
+    botActive: !engine.stopped,
+    activeCount: engine.positions.length + activePositions.length,
     uptimeMin: Math.floor((Date.now() - startTime) / 60000),
     btcTrend: btc15mTrend,
     btcIsGreen: btc15mIsGreen
@@ -4707,11 +4743,6 @@ function formatExitReasonCompact(reason) {
 function serveDashboardHtml() {
   const stats = getStats();
   const dailySummary = buildDailySummary(history);
-  const gateSnap = engineSnapshot().gates || {};
-  const gateEntryLbl = (gateSnap.entry || 'motor').length > 38
-    ? (gateSnap.entry || '').slice(0, 36) + '…'
-    : (gateSnap.entry || 'motor');
-  const vipKeys = Object.keys(VIP_TARGETS);
 
   return `<!DOCTYPE html>
 <html lang="tr">
@@ -5341,8 +5372,8 @@ function serveDashboardHtml() {
               <span class="status-pill green" id="liveStatus" style="font-size:8.5px;padding:1.5px 5px;">ÇALIŞIYOR</span>
             </div>
             <div class="mini-status-chip">
-              <span class="mini-lbl">SLOT</span>
-              <span class="status-pill purple" id="posCount" style="font-size:8.5px;padding:1.5px 5px;">${stats.activeCount} / ${CONFIG.maxSlots}</span>
+              <span class="mini-lbl">AÇIK</span>
+              <span class="status-pill purple" id="posCount" style="font-size:8.5px;padding:1.5px 5px;">${stats.activeCount}</span>
             </div>
             <div class="mini-status-chip">
               <span class="mini-lbl">BTC</span>
@@ -5351,27 +5382,24 @@ function serveDashboardHtml() {
           </div>
           <div class="agent-compact-list">
             <div class="agent-row">
-              <span class="agent-name">Piyasa</span>
-              <span class="status-pill ${liveBtcRegime.regime === 'BULL' ? 'green' : (liveBtcRegime.regime === 'BEAR' ? 'red' : (liveBtcRegime.regime === 'CHOP' ? 'amber' : ''))}" id="gateBtcRegime">${liveBtcRegime.label}</span>
+              <span class="agent-name">Motor</span>
+              <span class="status-pill green">8 long + 8 short + trend · 2x</span>
             </div>
             <div class="agent-row">
-              <span class="agent-name">Motor</span>
-              <span class="status-pill green" id="gateEngine">${gateEntryLbl}</span>
+              <span class="agent-name">Trend</span>
+              <span class="status-pill" id="enTrend">bekleniyor</span>
             </div>
-            <div class="agent-row" id="gateBreakerRow" style="display:${stats.circuit ? 'flex' : 'none'};">
-              <span class="agent-name">Devre Kesici</span>
-              <span class="status-pill red" id="gateBreaker">🛑 KORUMA AKTİF</span>
-            </div>
+            <div id="enError" style="display:none; font-size:10.5px; color:var(--red); line-height:1.4; padding-top:4px;"></div>
           </div>
         </div>
 
         <div class="sidebar-section-title" style="margin-top:8px;">💰 SEANS PERFORMANSI</div>
         <div class="perf-hero-card">
           <div>
-            <span class="perf-hero-title">KASA BAKİYESİ</span>
-            <span class="perf-hero-sub" id="stPnl">${parseFloat(stats.totalPnl) >= 0 ? '+' : ''}$${stats.totalPnl} (%${stats.totalRoi})</span>
+            <span class="perf-hero-title">KASA (AÇIKLAR DAHİL)</span>
+            <span class="perf-hero-sub" id="stPnl">Toplam: ${stats.equityPnl >= 0 ? '+' : '-'}$${Math.abs(stats.equityPnl).toFixed(2)} (%${stats.equityRoi})</span>
           </div>
-          <div class="perf-hero-val" id="stBalance">$${stats.balance}</div>
+          <div class="perf-hero-val" id="stBalance">$${stats.equity}</div>
         </div>
 
         <div class="perf-grid-4">
@@ -5388,14 +5416,14 @@ function serveDashboardHtml() {
             <span class="perf-mini-val" id="stWinsLosses">${stats.wins}K / ${stats.losses}Z</span>
           </div>
           <div class="perf-mini-card">
-            <span class="perf-mini-label">Hedefe ulaşan</span>
-            <span class="perf-mini-val" style="color:var(--amber);" id="stMega">${stats.megaWins} Adet</span>
+            <span class="perf-mini-label">Açık Kâr/Zarar</span>
+            <span class="perf-mini-val" id="stOpenPnl">$${stats.openPnl}</span>
           </div>
         </div>
 
         <div class="perf-grid-4">
           <div class="perf-mini-card" title="Bugün (TR) kapanan işlemlerin net kâr/zararı">
-            <span class="perf-mini-label">Bugün Net · <span id="stTodaySub">${stats.todayTrades} işl (${stats.todayWins}K/${stats.todayLosses}Z)</span></span>
+            <span class="perf-mini-label">Bugün Kapanan · <span id="stTodaySub">${stats.todayTrades} işl (${stats.todayWins}K/${stats.todayLosses}Z)</span></span>
             <span class="perf-mini-val" id="stTodayPnl" style="color:${parseFloat(stats.todayPnl) >= 0 ? 'var(--green)' : 'var(--red)'};">${parseFloat(stats.todayPnl) >= 0 ? '+$' : '-$'}${Math.abs(parseFloat(stats.todayPnl)).toFixed(2)} (${parseFloat(stats.todayRoi) >= 0 ? '+' : ''}%${stats.todayRoi})</span>
           </div>
           <div class="perf-mini-card" title="Toplam brüt kâr / toplam brüt zarar oranı ve ortalama işlem">
@@ -5412,31 +5440,31 @@ function serveDashboardHtml() {
           </div>
         </div>
 
-        <div class="sidebar-section-title">⚙️ RİSK & AYARLAR</div>
-        <div class="param-grid-2x2">
-          <div class="param-card">
-            <div class="param-header"><span>MAX İŞLEM</span><span>BTC yönü</span></div>
-            <div class="param-input-wrap"><input type="number" id="inpSlots" min="1" max="20" value="${CONFIG.maxSlots}"><span class="param-unit">adet</span></div>
+        <div class="sidebar-section-title">⏱️ MOTOR</div>
+        <div class="perf-grid-4">
+          <div class="perf-mini-card" title="Açık pozisyonların toplamı kasanın kaç katı">
+            <span class="perf-mini-label">Toplam Büyüklük</span>
+            <span class="perf-mini-val" id="enGross">-</span>
           </div>
-          <div class="param-card" title="Limitsiz bileşik kasa riski (%1–%10): Bakiye büyüdükçe işlem boyutu otomatik katlanır">
-            <div class="param-header"><span>İŞLEM RİSKİ</span><span id="stRiskUsd">~$${(parseFloat(stats.balance || 100) * ((Number(CONFIG.riskPct) || 2.0) / 100)).toFixed(2)}</span></div>
-            <div class="param-input-wrap"><input type="number" id="inpRiskPct" step="0.1" min="1" max="10" value="${CONFIG.riskPct}"><span class="param-unit">%</span></div>
+          <div class="perf-mini-card" title="Bu motorun başından beri ödediği işlem masrafı ve funding">
+            <span class="perf-mini-label">Masraf / Funding</span>
+            <span class="perf-mini-val" id="enCost">-</span>
           </div>
-          <div class="param-card">
-            <div class="param-header"><span>KALDIRAÇ</span><span>sınır</span></div>
-            <div class="param-input-wrap"><input type="number" id="inpLev" value="${CONFIG.leverage}"><span class="param-unit">x</span></div>
+          <div class="perf-mini-card">
+            <span class="perf-mini-label">Sonraki Sepet Kararı</span>
+            <span class="perf-mini-val" id="enNextBasket" style="font-size:11px;">-</span>
           </div>
-          <div class="param-card" title="Koindeki 15dk oynaklığa (ATR) göre %1.0 ile %2.8 arasında otomatik belirlenir">
-            <div class="param-header"><span>ZARAR KES</span><span>otomatik</span></div>
-            <div class="param-static-val"><span>%1 – %2.8</span></div>
+          <div class="perf-mini-card">
+            <span class="perf-mini-label">Sonraki Trend Kararı</span>
+            <span class="perf-mini-val" id="enNextTrend" style="font-size:11px;">-</span>
           </div>
         </div>
 
-        <div class="sidebar-section-title">🧭 V12.0 CLEAN TREND (2 MOTOR)</div>
+        <div class="sidebar-section-title">🧭 KURALLAR</div>
         <div class="sidebar-plan-card">
-          <div class="sidebar-plan-row">⏱️ <b>Saf Binance 15m + Dürüst Taker (%0.05+%0.05):</b> Sıfır komisyon illüzyonu · <b>60dk soğuma</b> · <b>72s Toksik Koin Karantinası</b>.</div>
-          <div class="sidebar-plan-row">🐋 <b>Yalnızca Trend Yönü (2 Motor):</b> <b>Balina SHORT (Ayı, No-BE)</b> + <b>⚡ VOL_BO LONG (Hiper-Vol 2×ATR)</b> · <i>BB_MR / WHALE_L / EMA_REJ / Scout kapalı</i>.</div>
-          <div class="sidebar-plan-row">🛡️ <b>Korelasyon &amp; Risk Zırhı:</b> <b>Max 5 Slot</b> (aynı yön max 4 · mum başı max 2) · <b>%2.0 Risk</b> · <b>15x Güvenli Kaldıraç</b> · <b>DD Kalkanı -%45</b>.</div>
+          <div class="sidebar-plan-row">⚖️ <b>Sepet (her gün 19:00):</b> son 14 günün en güçlü 8 coini long, en zayıf 8 coini short. Toplamı kasanın 1 katı. Coin başına stop yok.</div>
+          <div class="sidebar-plan-row">📈 <b>Trend (her gün 03:00):</b> BTC 100 günlük ortalamasının üstündeyse yükselen büyük coinlerde long, altındaysa nakit. En çok kasanın 1 katı.</div>
+          <div class="sidebar-plan-row">⚠️ <b>Kârlılığı kanıtlanmış değil.</b> Uzun testte kârlı, ama kasa yolda yarıya indi. 8 Ekim – 23 Aralık 2026 günlerinde -%24.</div>
         </div>
 
         <details id="cloudVaultDetails" style="margin-top:8px; background:var(--panel2); border:1px solid var(--border); border-radius:8px; padding:7px 9px;">
@@ -5477,10 +5505,10 @@ function serveDashboardHtml() {
             </div>
             <details style="border-top:1px dashed var(--border); padding-top:5px;">
               <summary style="cursor:pointer; font-size:9.5px; color:var(--muted); font-weight:700;">📱 Opsiyonel: WhatsApp (CallMeBot) Yedeği</summary>
-              <div style="display:grid; grid-template-columns:1fr 1fr; gap:5px; margin-top:5px;">
+              <form onsubmit="return false" autocomplete="off" style="display:grid; grid-template-columns:1fr 1fr; gap:5px; margin-top:5px;">
                 <input type="text" id="inpWaPhone" placeholder="Tel: 905xxxxxxxxx" style="width:100%; box-sizing:border-box; background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:5px 7px; font-size:10.5px; font-weight:700;">
-                <input type="password" id="inpWaKey" placeholder="CallMeBot API Key" style="width:100%; box-sizing:border-box; background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:5px 7px; font-size:10.5px; font-weight:700;">
-              </div>
+                <input type="password" id="inpWaKey" autocomplete="off" placeholder="CallMeBot API Key" style="width:100%; box-sizing:border-box; background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:5px 7px; font-size:10.5px; font-weight:700;">
+              </form>
             </details>
           </div>
         </details>
@@ -5497,8 +5525,7 @@ function serveDashboardHtml() {
       <!-- SAĞ PANEL: İŞLEMLER -->
       <div class="panel">
         <h2>
-          <span>🎯 BEKLEYEN MOONSHOT POZİSYONLARI</span>
-          <!-- <span class="badge-moon">🚀 10X TREND MODU</span> -->
+          <span>🎯 AÇIK POZİSYONLAR</span>
         </h2>
 
         <!-- ŞAMPİYON KOİNLER (GİZLENDİ) -->
@@ -5511,7 +5538,7 @@ function serveDashboardHtml() {
 
         <!-- MOBİL KARTLAR (AKTİF POZİSYONLAR) -->
         <div id="activeCardsMobile" class="mobile-cards-container">
-          ${renderActiveCards(activePositions)}
+          <div class="empty-cards-msg">Yükleniyor...</div>
         </div>
 
         <!-- AKTİF POZİSYONLAR TABLOSU -->
@@ -5523,15 +5550,16 @@ function serveDashboardHtml() {
                 <th>#</th>
                 <th>Sembol</th>
                 <th>Yön</th>
-                <th>Giriş / Fiyat</th>
-                <th>Stop / BE Durumu</th>
-                <th>MFE (Max Kâr)</th>
-                <th>Anlık ROI / PnL</th>
-                <th>İşlem</th>
+                <th>Sinyal</th>
+                <th>Tutar</th>
+                <th>Giriş / Anlık</th>
+                <th>Fiyat</th>
+                <th>Net</th>
+                <th>Açılış</th>
               </tr>
             </thead>
             <tbody id="activeTbody">
-              ${renderActiveRows(activePositions)}
+              <tr><td colspan="9" style="text-align:center;color:var(--muted);padding:24px;">Yükleniyor...</td></tr>
             </tbody>
           </table>
         </div>
@@ -5564,9 +5592,9 @@ function serveDashboardHtml() {
           </div>
         </details>
 
-        <!-- TAMAMLANAN MOONSHOT GEÇMİŞİ -->
+        <!-- TAMAMLANAN İŞLEMLER -->
         <h2 style="margin-top:14px;">
-          <span>📜 TAMAMLANAN MOONSHOT GEÇMİŞİ</span>
+          <span>📜 TAMAMLANAN İŞLEMLER</span>
           <span style="font-size:11px;color:var(--muted);font-weight:600;"><span id="histCount">${history.length}</span> KAYIT</span>
         </h2>
 
@@ -5810,6 +5838,7 @@ function serveDashboardHtml() {
       if (n < 1) return n.toFixed(4);
       return n.toFixed(2);
     }
+    ${fmtDuration}
     const LS_HIST = "moon_cloud_history";
     const LS_BAL = "moon_cloud_balance";
     window.isResetting = false;
@@ -5978,26 +6007,28 @@ function serveDashboardHtml() {
           localStorage.setItem('moon_reset_epoch', serverResetEpoch.toString());
         }
 
-        // ⚙️ Ayar senkronu (deploy sonrası sunucu varsayılana döndüyse tarayıcı kaydını geri yükler)
-        syncSettings(data.settings, data.settingsCustomized);
         if (data.whatsapp) syncWhatsAppUi(data.whatsapp);
         if (data.cloudVault) syncCloudVaultUi(data.cloudVault);
 
         // Performans & İstatistikler
-        document.getElementById("stBalance").innerText = '$' + data.stats.balance;
-        const riskUsdEl = document.getElementById("stRiskUsd");
-        if (riskUsdEl) {
-          const rPctNow = (data.settings && data.settings.riskPct) ? parseFloat(data.settings.riskPct) : 1.4;
-          riskUsdEl.innerText = '~$' + (parseFloat(data.stats.balance || 100) * (rPctNow / 100)).toFixed(2);
-        }
-        const pnlEl = document.getElementById("stPnl");
-        pnlEl.innerText = (parseFloat(data.stats.totalPnl) >= 0 ? '+' : '') + '$' + data.stats.totalPnl + ' (%' + data.stats.totalRoi + ')';
-        pnlEl.style.color = parseFloat(data.stats.totalPnl) >= 0 ? 'var(--green)' : 'var(--red)';
+        const setEl = function(id, txt, clr) { const el = document.getElementById(id); el.innerText = txt; if (clr) el.style.color = clr; };
+        const tone = function(v) { return v > 0.005 ? 'var(--green)' : (v < -0.005 ? 'var(--red)' : 'var(--text)'); };
+        const eqPnl = Number(data.stats.equityPnl), openPnl = Number(data.stats.openPnl);
+        setEl('stBalance', '$' + data.stats.equity);
+        setEl('stPnl', 'Toplam: ' + (eqPnl >= 0 ? '+$' : '-$') + Math.abs(eqPnl).toFixed(2) + ' (%' + data.stats.equityRoi + ')', tone(eqPnl));
+        setEl('stOpenPnl', (openPnl >= 0 ? '+$' : '-$') + Math.abs(openPnl).toFixed(2), tone(openPnl));
+        const en = data.engine;
+        setEl('enGross', en.grossX.toFixed(2) + 'x (L ' + en.longX.toFixed(2) + ' · S ' + en.shortX.toFixed(2) + ')');
+        setEl('enCost', '-$' + en.costUsd.toFixed(2) + ' / ' + (en.fundingUsd >= 0 ? '+$' : '-$') + Math.abs(en.fundingUsd).toFixed(2));
+        setEl('enNextBasket', en.nextBasketStr);
+        setEl('enNextTrend', en.nextTrendStr);
+        setEl('enTrend', !en.btc ? 'ilk karar bekleniyor' : (en.btc.ok ? 'açık: BTC ortalamanın üstünde' : 'nakitte: BTC ortalamanın altında'));
+        setEl('enError', en.lastError ? '⚠️ ' + en.lastError : '');
+        document.getElementById('enError').style.display = en.lastError ? 'block' : 'none';
         const actCnt = Number(data.stats.activeCount) || 0;
         document.getElementById("stTotalTrades").innerText = data.stats.totalTrades + (actCnt > 0 ? (' (+' + actCnt + ' Açık)') : '');
         document.getElementById("stWinRate").innerText = '%' + data.stats.winRate;
         document.getElementById("stWinsLosses").innerText = data.stats.wins + 'K / ' + data.stats.losses + 'Z';
-        document.getElementById("stMega").innerText = data.stats.megaWins + ' Adet';
         const fmtSgnUsd = function(v) { const n = Number(v) || 0; return (n >= 0 ? '+$' : '-$') + Math.abs(n).toFixed(2); };
         const tdPnlEl = document.getElementById("stTodayPnl");
         if (tdPnlEl && data.stats.todayPnl !== undefined) {
@@ -6079,31 +6110,12 @@ function serveDashboardHtml() {
           liveSt.innerText = on ? 'ÇALIŞIYOR' : 'DURDU';
           liveSt.className = 'status-pill ' + (on ? 'green' : '');
         }
-        document.getElementById("posCount").innerText = data.stats.activeCount + ' / ' + (data.stats.liveSlots || (data.settings && data.settings.slots) || '1');
+        document.getElementById("posCount").innerText = data.stats.activeCount;
         document.getElementById("histCount").innerText = data.history.length;
 
         const btcEl = document.getElementById("btcVal");
         btcEl.innerText = data.stats.btcTrend;
         btcEl.style.color = data.stats.btcIsGreen ? 'var(--green)' : 'var(--red)';
-
-        const ts = data.teamStatus || {};
-        const g = ts.gates || {};
-        const ge = document.getElementById('gateEngine');
-        if (ge && g.entry) {
-          ge.innerText = g.entry.length > 38 ? g.entry.slice(0, 36) + '…' : g.entry;
-        }
-        const gbr = document.getElementById('gateBtcRegime');
-        if (gbr && data.btcRegime && data.btcRegime.label) {
-          gbr.innerText = data.btcRegime.label;
-          gbr.className = 'status-pill ' + (data.btcRegime.regime === 'BULL' ? 'green' : (data.btcRegime.regime === 'BEAR' ? 'red' : (data.btcRegime.regime === 'CHOP' ? 'amber' : '')));
-        }
-        const brRow = document.getElementById("gateBreakerRow");
-        const br = document.getElementById("gateBreaker");
-        if (brRow) brRow.style.display = data.stats.circuit ? 'flex' : 'none';
-        if (br) {
-          br.innerText = data.stats.circuit ? '🛑 KORUMA AKTİF' : 'kapalı';
-          br.className = 'status-pill ' + (data.stats.circuit ? 'red' : '');
-        }
 
         const dBox = document.getElementById("dialogueBox");
         if (dBox && data.logs) {
@@ -6116,110 +6128,52 @@ function serveDashboardHtml() {
           }
         }
 
-        // Aktif Pozisyonlar Tablosu
-        const tbody = document.getElementById("activeTbody");
-        if (data.positions.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="8" style="text-align:center; padding:35px 15px;"><div style="font-size:32px; margin-bottom:12px; filter:grayscale(0.3);">🔭</div><div style="color:var(--text); font-weight:700; font-size:14px; letter-spacing:0.5px;">TETİKTE BEKLENİYOR</div><div style="color:var(--muted); font-size:11px; margin-top:6px; max-width:320px; margin-left:auto; margin-right:auto; line-height:1.4;">Kırılım testi, defter fiyatı ve yargıç taranıyor.</div></td></tr>';
-        } else {
-          tbody.innerHTML = data.positions.map((p, idx) => {
+        // Açık pozisyonlar: tablo (masaüstü) ve kartlar (mobil)
+        const usd = function(v) { return (v >= 0 ? '+$' : '-$') + Math.abs(v).toFixed(2); };
+        const pct = function(v, n) { return (v >= 0 ? '+%' : '-%') + Math.abs(v).toFixed(n); };
+        const opened = function(p) { return new Date(p.openedAt).toLocaleString('tr-TR', { timeZone: 'Europe/Istanbul', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }); };
+        const emptyMsg = 'Açık pozisyon yok. Sonraki sepet kararı: ' + en.nextBasketStr;
+        document.getElementById("activeTbody").innerHTML = en.positions.length === 0
+          ? '<tr><td colspan="9" style="text-align:center; color:var(--muted); padding:28px;">' + emptyMsg + '</td></tr>'
+          : en.positions.map((p, idx) => {
             const isLong = p.side === 'LONG';
-            const isWin = (p.pnl || 0) >= 0;
-            const stopText = p.exitMode === 'FIXED_TP'
-              ? '<span class="badge-be" style="background:#0284c7;color:#fff;">🎯 ' + (Number(p.tpMult) || 2.2).toFixed(1) + 'R TP (+%' + (p.moonPct || (p.slPct || 1.5) * 2.2).toFixed(2) + ') · SL -%' + (p.slPct || 1.5).toFixed(2) + '</span>'
-              : (p.beLocked
-                ? (p.tp1Taken
-                    ? '<span class="badge-be" style="background:#059669;color:#fff;">🔒 RUNNER İZ SÜREN</span>'
-                    : '<span class="badge-be">🛡️ KÂR KİLİDİ ($0 RİSK)</span>')
-                : '<span class="badge-sl">🛑 STOP: -%' + (p.slPct || 1.5).toFixed(2) + '</span>');
-
-            const roiStr = (p.roi >= 0 ? '+' : '') + (p.roi || 0).toFixed(2) + '%';
-            const pnlStr = (p.pnl >= 0 ? '+$' : '-$') + Math.abs(p.pnl || 0).toFixed(2);
-            const tagStr = p.radarTag ? p.radarTag : (isLong ? 'Boğa Kırılımı' : 'Ayı Kırılımı');
-
             return \`
               <tr style="border-left: 2px solid \${isLong ? 'var(--green)' : 'var(--red)'};">
                 <td style="color:var(--muted);font-weight:700;">\${idx+1}</td>
-                <td>
-                  <div style="display:flex; flex-direction:column; gap:2px;">
-                    <div style="display:flex; align-items:center; gap:5px;">
-                      <span style="font-family:'JetBrains Mono'; font-weight:900; font-size:13px; color:var(--text); letter-spacing:0.5px;">\${p.symbol}</span>
-                      <span class="badge-strat" style="font-size:8.5px; padding:1px 5px; font-weight:800;">\${p.convictionLabel ? p.convictionLabel + ' ($' + p.margin + ')' : '$' + (p.margin || 15)}</span>
-                    </div>
-                    <span style="font-size:9.5px; color:var(--muted); text-overflow:ellipsis; white-space:nowrap; overflow:hidden; max-width:140px;" title="\${tagStr}">⚡ \${tagStr}</span>
-                  </div>
-                </td>
-                <td>
-                  <span class="\${isLong ? 'badge-side-long' : 'badge-side-short'}">\${isLong ? '▲ LONG' : '▼ SHORT'}</span>
-                </td>
-                <td>
-                  <div style="display:flex; flex-direction:column; gap:2px;">
-                    <div><span style="color:var(--muted);font-size:10px;">Giriş: </span><span style="color:var(--text);font-weight:700;">$\${parseFloat(p.entryPrice).toFixed(4)}</span></div>
-                    <div><span style="color:var(--muted);font-size:10px;">Anlık: </span><span style="color:var(--blue);font-weight:700;">$\${parseFloat(p.currentPrice).toFixed(4)}</span></div>
-                  </div>
-                </td>
-                <td>\${stopText}</td>
-                <td>
-                  <div style="display:flex; flex-direction:column; gap:2px;">
-                    <span style="color:var(--green);font-weight:800;font-size:11px;">+\${(p.mfe || 0).toFixed(2)}%</span>
-                    <span style="color:var(--red);font-weight:600;font-size:9px;">-\${(p.mae || 0).toFixed(2)}%</span>
-                  </div>
-                </td>
-                <td>
-                  <div class="\${isWin ? 'badge-pnl-pos' : 'badge-pnl-neg'}" style="font-size:12px; padding:3px 6px; text-align:center;">
-                    \${roiStr} <br><span style="font-size:9.5px; opacity:0.85;">\${pnlStr}</span>
-                  </div>
-                </td>
-                <td>
-                  <button onclick="closePosition('\${p.id}')" class="btn-close-pos">✖ Kapat</button>
-                </td>
+                <td><span style="font-family:'JetBrains Mono'; font-weight:900; font-size:13px;">\${p.symbol}</span> <span class="badge-strat" style="font-size:8.5px; padding:1px 5px;">\${p.sleeve}</span></td>
+                <td><span class="\${isLong ? 'badge-side-long' : 'badge-side-short'}">\${isLong ? '▲ LONG' : '▼ SHORT'}</span></td>
+                <td title="Son \${p.signalDays} gündeki fiyat değişimi">\${pct(p.signalPct, 1)} <span style="color:var(--muted);font-size:9.5px;">(\${p.signalDays} gün)</span></td>
+                <td>$\${p.notional.toFixed(2)}</td>
+                <td style="font-size:11px;">\${radarNum(p.entryPrice)} <span style="color:var(--blue);">➔</span> <b>\${radarNum(p.currentPrice)}</b></td>
+                <td>\${pct(p.movePct, 2)}</td>
+                <td><span class="\${p.pnl >= 0 ? 'badge-pnl-pos' : 'badge-pnl-neg'}">\${usd(p.pnl)}</span></td>
+                <td style="color:var(--muted);font-size:10px;">\${opened(p)}</td>
               </tr>
             \`;
           }).join('');
-        }
-
-        // 2. Aktif Pozisyonlar - Mobil Kartlar (iPHONE)
-        const activeCardsEl = document.getElementById("activeCardsMobile");
-        if (activeCardsEl) {
-          if (data.positions.length === 0) {
-            activeCardsEl.innerHTML = '<div class="empty-cards-msg">Kırılım testi taranıyor.</div>';
-          } else {
-            activeCardsEl.innerHTML = data.positions.map((p, idx) => {
-              const isLong = p.side === 'LONG';
-              const isWin = (p.pnl || 0) >= 0;
-              const stopText = p.exitMode === 'FIXED_TP'
-                ? '<span class="badge-be" style="background:#0284c7;color:#fff;">🎯 ' + (Number(p.tpMult) || 2.2).toFixed(1) + 'R TP (+%' + (p.moonPct || (p.slPct || 1.5) * 2.2).toFixed(2) + ') · SL -%' + (p.slPct || 1.5).toFixed(2) + '</span>'
-                : (p.beLocked
-                  ? (p.tp1Taken
-                      ? '<span class="badge-be" style="background:#059669;color:#fff;">🔒 RUNNER İZ SÜREN</span>'
-                      : '<span class="badge-be">🛡️ BAŞABAŞ ($0 RİSK)</span>')
-                  : ('<span class="badge-sl">🛑 STOP: -%' + (p.slPct || 1.5).toFixed(2) + '</span>'));
-              const roiStr = (p.roi >= 0 ? '+' : '') + (p.roi || 0).toFixed(1) + '%';
-              const pnlStr = (p.pnl >= 0 ? '+$' : '-$') + Math.abs(p.pnl || 0).toFixed(2);
-
-              return \`
-                <div class="pos-card-mobile \${isLong ? 'card-long' : 'card-short'}">
-                  <div class="pos-card-header">
-                    <div style="display:flex;align-items:center;gap:6px;">
-                      <span class="pos-card-sym">\${p.symbol}</span>
-                      <span class="\${isLong ? 'badge-side-long' : 'badge-side-short'}">\${isLong ? '▲ LONG ' : '▼ SHORT '}\${p.leverage || 15}x</span>
-                      <span class="badge-strat" style="font-size:8.5px;padding:1px 5px;font-weight:800;">\${p.convictionLabel ? p.convictionLabel + ' ($' + p.margin + ')' : '$' + (p.margin || 15)}</span>
-                    </div>
-                    <span class="\${isWin ? 'badge-pnl-pos' : 'badge-pnl-neg'}" style="font-size:13px;font-weight:900;">\${roiStr} (\${pnlStr})</span>
+        document.getElementById("activeCardsMobile").innerHTML = en.positions.length === 0
+          ? '<div class="empty-cards-msg">' + emptyMsg + '</div>'
+          : en.positions.map((p) => {
+            const isLong = p.side === 'LONG';
+            return \`
+              <div class="pos-card-mobile \${isLong ? 'card-long' : 'card-short'}">
+                <div class="pos-card-header">
+                  <div style="display:flex;align-items:center;gap:6px;">
+                    <span class="pos-card-sym">\${p.symbol}</span>
+                    <span class="\${isLong ? 'badge-side-long' : 'badge-side-short'}">\${isLong ? '▲ LONG' : '▼ SHORT'}</span>
+                    <span class="badge-strat" style="font-size:8.5px;padding:1px 5px;">\${p.sleeve}</span>
                   </div>
-                  <div class="pos-card-grid">
-                    <div><span class="card-lbl">Giriş:</span> <span class="card-val">$\${parseFloat(p.entryPrice).toFixed(4)}</span></div>
-                    <div><span class="card-lbl">Canlı:</span> <span class="card-val">$\${parseFloat(p.currentPrice).toFixed(4)}</span></div>
-                    <div><span class="card-lbl">MFE (Zirve):</span> <span class="card-val" style="color:var(--green)">+%\${(p.mfe || 0).toFixed(2)}</span></div>
-                    <div><span class="card-lbl">Durum:</span> \${stopText}</div>
-                  </div>
-                  <div class="pos-card-footer">
-                    <button onclick="closePosition('\${p.id}')" class="btn-close-pos" style="width:100%;min-height:36px;font-size:12px;">✕ Pozisyonu Kapat</button>
-                  </div>
+                  <span class="\${p.pnl >= 0 ? 'badge-pnl-pos' : 'badge-pnl-neg'}" style="font-size:13px;font-weight:900;">\${usd(p.pnl)}</span>
                 </div>
-              \`;
-            }).join('');
-          }
-        }
+                <div class="pos-card-grid">
+                  <div><span class="card-lbl">Giriş:</span> <span class="card-val">$\${radarNum(p.entryPrice)}</span></div>
+                  <div><span class="card-lbl">Anlık:</span> <span class="card-val">$\${radarNum(p.currentPrice)} (\${pct(p.movePct, 2)})</span></div>
+                  <div><span class="card-lbl">Tutar:</span> <span class="card-val">$\${p.notional.toFixed(2)}</span></div>
+                  <div><span class="card-lbl">Sinyal:</span> <span class="card-val">\${pct(p.signalPct, 1)} (\${p.signalDays} gün)</span></div>
+                </div>
+              </div>
+            \`;
+          }).join('');
 
         // Geçmiş Tablosu
         const histTbody = document.getElementById("historyTbody");
@@ -6238,7 +6192,7 @@ function serveDashboardHtml() {
                 <td style="font-weight:800;color:var(--text);font-family:'JetBrains Mono';">\${h.symbol}</td>
                 <td><span class="\${h.side === 'LONG' ? 'badge-side-long' : 'badge-side-short'}">\${h.side}</span></td>
                 <td><span class="badge-signal \${sig.badgeClass}" title="\${escapeHtml(sig.full)}">\${sig.short}</span></td>
-                <td style="color:var(--muted);font-size:10px;">\${h.durationMin} dk</td>
+                <td style="color:var(--muted);font-size:10px;">\${fmtDuration(h.durationMin)}</td>
                 <td><span class="badge-exit \${exit.badgeClass}" title="\${escapeHtml(exit.full)}">\${exit.short}</span></td>
                 <td style="color:var(--green);font-weight:800;">+\${(h.mfe || 0).toFixed(2)}%</td>
                 <td style="color:\${isWin ? 'var(--green)' : 'var(--red)'};font-weight:800;">\${isWin ? '+' : ''}$\${(h.pnl || 0).toFixed(2)}</td>
@@ -6277,7 +6231,7 @@ function serveDashboardHtml() {
                   </div>
                   <div class="hist-card-bot">
                     <span class="badge-signal \${sig.badgeClass}" title="\${escapeHtml(sig.full)}">\${sig.short}</span>
-                    <span style="color:var(--muted);font-size:9.5px;">MFE: <b style="color:var(--green)">+\${(h.mfe || 0).toFixed(2)}%</b> • \${h.durationMin}dk</span>
+                    <span style="color:var(--muted);font-size:9.5px;">MFE: <b style="color:var(--green)">+\${(h.mfe || 0).toFixed(2)}%</b> • \${fmtDuration(h.durationMin)}</span>
                   </div>
                 </div>
               \`;
@@ -6297,12 +6251,6 @@ function serveDashboardHtml() {
           '<div style="color:var(--text-secondary);font-size:13px;line-height:1.45;">' + escapeHtml(l.msg) + '</div>' +
         '</div>';
       }).join('');
-    }
-
-    async function closePosition(id) {
-      if (!confirm("Bu pozisyonu manuel olarak kapatmak istiyor musunuz?")) return;
-      await fetch('/api/close-position?id=' + id);
-      updateDashboard();
     }
 
     async function resetBalance() {
@@ -6534,107 +6482,11 @@ function serveDashboardHtml() {
     }
 
 
-    // Parametreleri Dinamik Güncelleme (sunucuya + tarayıcı hafızasına kaydeder)
-    const LS_SET = 'moon_settings';
-    const SET_IDS = { slots: 'inpSlots', riskPct: 'inpRiskPct', lev: 'inpLev' };
-    let settingsSynced = false;
-
-    function readSettingsFromInputs() {
-      const o = {};
-      Object.keys(SET_IDS).forEach(k => {
-        const el = document.getElementById(SET_IDS[k]);
-        if (el) o[k] = el.value;
-      });
-      return o;
-    }
-
-    async function pushSettings(o) {
-      await fetch('/api/update-settings?' + new URLSearchParams(o).toString());
-    }
-
-    async function syncSettings(serverSettings, customized) {
-      if (!serverSettings) return;
-      settingsSynced = true;
-      try {
-        // Sunucu daima kaynaktır (Master). Sunucudaki kalibre ayarları ekrana yazar.
-        Object.keys(SET_IDS).forEach(k => {
-          if (serverSettings[k] !== undefined && serverSettings[k] !== '') {
-            const el = document.getElementById(SET_IDS[k]);
-            if (el && document.activeElement !== el) el.value = serverSettings[k];
-          }
-        });
-        localStorage.setItem(LS_SET, JSON.stringify(serverSettings));
-      } catch (e) {}
-    }
-
-    Object.keys(SET_IDS).forEach(k => {
-      const el = document.getElementById(SET_IDS[k]);
-      if (el) {
-        el.addEventListener('change', async () => {
-          const o = readSettingsFromInputs();
-          try { localStorage.setItem(LS_SET, JSON.stringify(o)); } catch (e) {}
-          await pushSettings(o);
-          updateDashboard();
-        });
-      }
-    });
-
     updateDashboard();
     setInterval(updateDashboard, 2000);
   </script>
 </body>
 </html>`;
-}
-
-function renderActiveRows(positions) {
-  if (!positions || positions.length === 0) {
-    return '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:24px;font-size:12px;">Kırılım testi taranıyor.</td></tr>';
-  }
-  return positions.map((p, idx) => {
-    const isLong = p.side === 'LONG';
-    const totOpenPnl = (p.pnl || 0) + (p.tp1Pnl || 0) + (p.tp2Pnl || 0);
-    const initM = p.initialMargin || p.margin || 25;
-    const totOpenRoi = initM > 0 ? (totOpenPnl / initM) * 100 : (p.roi || 0);
-    const isWin = totOpenPnl >= 0;
-    const stopText = p.exitMode === 'FIXED_TP'
-      ? `<span class="badge-be" style="background:#0284c7;color:#fff;">🎯 ${(Number(p.tpMult) || 2.2).toFixed(1)}R TP (+%${(p.moonPct || (p.slPct || 1.5) * 2.2).toFixed(2)}) · SL -%${(p.slPct || CONFIG.slPct).toFixed(2)}</span>`
-      : (p.beLocked
-        ? (p.tp1Taken
-            ? '<span class="badge-be" style="background:#059669;color:#fff;">🔒 RUNNER İZ SÜREN</span>'
-            : '<span class="badge-be">🛡️ BAŞABAŞ ($0 RİSK)</span>')
-        : `<span class="badge-sl">🛑 STOP: -%${(p.slPct || CONFIG.slPct).toFixed(2)}</span>`);
-
-    const roiStr = (totOpenRoi >= 0 ? '+' : '') + totOpenRoi.toFixed(1) + '%';
-    const pnlStr = (totOpenPnl >= 0 ? '+$' : '-$') + Math.abs(totOpenPnl).toFixed(2);
-
-    return `
-      <tr>
-        <td style="color:var(--muted);font-weight:700;">${idx+1}</td>
-        <td>
-          <div style="display:flex;align-items:center;gap:4px;">
-            <span style="font-weight:900;color:var(--text);font-family:'JetBrains Mono';">${p.symbol}</span>
-            <span class="badge-strat">${p.convictionLabel ? p.convictionLabel + ' ($' + p.margin + ')' : '🚀 MOONSHOT ($' + (p.margin || 15) + ')'}</span>
-          </div>
-        </td>
-        <td>
-          <span class="${isLong ? 'badge-side-long' : 'badge-side-short'}">${isLong ? '▲ LONG' : '▼ SHORT'}</span>
-        </td>
-        <td>
-          <span style="color:var(--muted);">$ ${parseFloat(p.entryPrice).toFixed(4)}</span>
-          <span style="color:var(--blue);margin:0 2px;">➔</span>
-          <span style="color:var(--text);font-weight:800;">$ ${parseFloat(p.currentPrice).toFixed(4)}</span>
-        </td>
-        <td>${stopText}</td>
-        <td><span style="color:var(--green);font-weight:800;">+${(p.mfe || 0).toFixed(2)}%</span></td>
-        <td>
-          <span class="${isWin ? 'badge-pnl-pos' : 'badge-pnl-neg'}">${roiStr} (${pnlStr})</span>
-        </td>
-        <td>
-          <button onclick="closePosition('${p.id}')" class="btn-close-pos">Kapat</button>
-        </td>
-      </tr>
-    `;
-  }).join('');
 }
 
 function renderDailySummaryRows(days) {
@@ -6678,6 +6530,11 @@ function renderDailySummaryRows(days) {
   }).join('');
 }
 
+/** 90 dk, 5 sa, 3.2 gün. Sayfaya da aynen gömülür. */
+function fmtDuration(min) {
+  return min < 180 ? min + ' dk' : (min < 2880 ? Math.round(min / 60) + ' sa' : (min / 1440).toFixed(1) + ' gün');
+}
+
 function renderHistoryRows(hist) {
   if (!hist || hist.length === 0) {
     return '<tr><td colspan="10" style="text-align:center;color:var(--muted);padding:18px;">Henüz tamamlanan işlem geçmişi bulunmuyor.</td></tr>';
@@ -6694,7 +6551,7 @@ function renderHistoryRows(hist) {
         <td style="font-weight:800;color:var(--text);font-family:'JetBrains Mono';">${h.symbol}</td>
         <td><span class="${h.side === 'LONG' ? 'badge-side-long' : 'badge-side-short'}">${h.side}</span></td>
         <td><span class="badge-signal ${sig.badgeClass}" title="${escapeHtml(sig.full)}">${sig.short}</span></td>
-        <td style="color:var(--muted);font-size:10px;">${h.durationMin} dk</td>
+        <td style="color:var(--muted);font-size:10px;">${fmtDuration(h.durationMin)}</td>
         <td><span class="badge-exit ${exit.badgeClass}" title="${escapeHtml(exit.full)}">${exit.short}</span></td>
         <td style="color:var(--green);font-weight:800;">+${(h.mfe || 0).toFixed(2)}%</td>
         <td style="color:${isWin ? 'var(--green)' : 'var(--red)'};font-weight:800;">${isWin ? '+' : ''}$${(h.pnl || 0).toFixed(2)}</td>
@@ -6704,49 +6561,6 @@ function renderHistoryRows(hist) {
   }).join('');
 }
 
-function renderActiveCards(positions) {
-  if (!positions || positions.length === 0) {
-    return '<div class="empty-cards-msg">Kırılım testi taranıyor.</div>';
-  }
-  return positions.map((p, idx) => {
-    const isLong = p.side === 'LONG';
-    const totOpenPnl = (p.pnl || 0) + (p.tp1Pnl || 0) + (p.tp2Pnl || 0);
-    const initM = p.initialMargin || p.margin || 25;
-    const totOpenRoi = initM > 0 ? (totOpenPnl / initM) * 100 : (p.roi || 0);
-    const isWin = totOpenPnl >= 0;
-    const stopText = p.exitMode === 'FIXED_TP'
-      ? `<span class="badge-be" style="background:#0284c7;color:#fff;">🎯 ${(Number(p.tpMult) || 2.2).toFixed(1)}R TP (+%${(p.moonPct || (p.slPct || 1.5) * 2.2).toFixed(2)}) · SL -%${(p.slPct || CONFIG.slPct).toFixed(2)}</span>`
-      : (p.beLocked
-        ? (p.tp1Taken
-            ? '<span class="badge-be" style="background:#059669;color:#fff;">🔒 RUNNER İZ SÜREN</span>'
-            : '<span class="badge-be">🛡️ BAŞABAŞ ($0 RİSK)</span>')
-        : `<span class="badge-sl">🛑 STOP: -%${(p.slPct || CONFIG.slPct).toFixed(2)}</span>`);
-    const roiStr = (totOpenRoi >= 0 ? '+' : '') + totOpenRoi.toFixed(1) + '%';
-    const pnlStr = (totOpenPnl >= 0 ? '+$' : '-$') + Math.abs(totOpenPnl).toFixed(2);
-
-    return `
-      <div class="pos-card-mobile ${isLong ? 'card-long' : 'card-short'}">
-        <div class="pos-card-header">
-          <div style="display:flex;align-items:center;gap:6px;">
-            <span class="pos-card-sym">${p.symbol}</span>
-            <span class="${isLong ? 'badge-side-long' : 'badge-side-short'}">${isLong ? '▲ LONG ' : '▼ SHORT '}${p.leverage || CONFIG.leverage}x</span>
-            <span class="badge-strat" style="font-size:8.5px;padding:1px 5px;font-weight:800;">${p.convictionLabel ? p.convictionLabel + ' ($' + p.margin + ')' : '$' + (p.margin || 15)}</span>
-          </div>
-          <span class="${isWin ? 'badge-pnl-pos' : 'badge-pnl-neg'}" style="font-size:13px;font-weight:900;">${roiStr} (${pnlStr})</span>
-        </div>
-        <div class="pos-card-grid">
-          <div><span class="card-lbl">Giriş:</span> <span class="card-val">$${parseFloat(p.entryPrice).toFixed(4)}</span></div>
-          <div><span class="card-lbl">Canlı:</span> <span class="card-val">$${parseFloat(p.currentPrice).toFixed(4)}</span></div>
-          <div><span class="card-lbl">MFE (Zirve):</span> <span class="card-val" style="color:var(--green)">+%${(p.mfe || 0).toFixed(2)}</span></div>
-          <div><span class="card-lbl">Durum:</span> ${stopText}</div>
-        </div>
-        <div class="pos-card-footer">
-          <button onclick="closePosition('${p.id}')" class="btn-close-pos" style="width:100%;min-height:36px;font-size:12px;">✕ Pozisyonu Kapat</button>
-        </div>
-      </div>
-    `;
-  }).join('');
-}
 
 function renderHistoryCards(hist) {
   if (!hist || hist.length === 0) {
@@ -6775,7 +6589,7 @@ function renderHistoryCards(hist) {
         </div>
         <div class="hist-card-bot">
           <span class="badge-signal ${sig.badgeClass}" title="${escapeHtml(sig.full)}">${sig.short}</span>
-          <span style="color:var(--muted);font-size:9.5px;">MFE: <b style="color:var(--green)">+${(h.mfe || 0).toFixed(2)}%</b> • ${h.durationMin}dk</span>
+          <span style="color:var(--muted);font-size:9.5px;">MFE: <b style="color:var(--green)">+${(h.mfe || 0).toFixed(2)}%</b> • ${fmtDuration(h.durationMin)}</span>
         </div>
       </div>
     `;
@@ -6956,21 +6770,15 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
       stats: getStats(dailySummaryNow),
-      positions: activePositions,
+      engine: mainEngine.getStatus(),
       history: history.slice(0, 50),
       logs: logs.slice(0, 50),
       radar: radarList.slice(0, 30),
       resetEpoch: resetEpoch,
-      settings: getSettingsPayload(),
-      settingsCustomized: settingsCustomized,
       report: buildTradeReport(),
       dailySummary: dailySummaryNow,
       allTimeDailyTotals: computeAllTimeDailyTotals(dailySummaryNow),
-      teamStatus: engineSnapshot(),
-      dynamic: DYNAMIC,
       pingStats: pingStats,
-      shadowCount: shadowSignals.length,
-      btcRegime: liveBtcRegime,
       whatsapp: getWhatsAppPublicState(),
       cloudVault: getCloudVaultPublicState(),
       feed: {
@@ -6989,75 +6797,6 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (pathname === '/api/team') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(engineSnapshot(), null, 2));
-    return;
-  }
-
-  // 🛡️ TARAYICIDAN OTOMATİK DURUM VE GEÇMİŞ KURTARMA (RENDER YENİDEN BAŞLAMASINA KARŞI)
-  if (pathname === '/api/restore-state' && req.method === 'POST') {
-    try {
-      const body = await parseJsonBody(req);
-      const reqResetEpoch = body ? (body.resetEpoch || 0) : 0;
-      if (resetEpoch > 0 && reqResetEpoch <= resetEpoch) {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: "Sunucu sıfırlandı. Eski zombi geçmiş kesin olarak engellendi." }));
-        return;
-      }
-      if (body && ((Array.isArray(body.history) && body.history.length > 0) || (Array.isArray(body.positions) && body.positions.length > 0))) {
-        const existingIds = new Set(history.map(h => h.id));
-        let addedCount = 0;
-        if (Array.isArray(body.history)) {
-          body.history.forEach(t => {
-            if (!existingIds.has(t.id)) {
-              history.push(t);
-              existingIds.add(t.id);
-              addedCount++;
-            }
-          });
-        }
-        history.sort((a, b) => (b.id || 0) - (a.id || 0));
-        while (history.length > 500) {
-          const evicted = history.pop();
-          archiveEvictedTrade(evicted);
-        }
-
-        let restoredPositions = 0;
-        if (Array.isArray(body.positions) && body.positions.length > 0 && activePositions.length === 0) {
-          activePositions = body.positions.slice(0, CONFIG.maxSlots);
-          restoredPositions = activePositions.length;
-        }
-
-        if (Object.keys(dailyArchive).length === 0) {
-          const totalPnl = history.reduce((acc, h) => acc + (h.pnl || 0), 0);
-          const activeTpPnl = Array.isArray(activePositions) ? activePositions.reduce((acc, p) => acc + (p.tp1Pnl || 0) + (p.tp2Pnl || 0), 0) : 0;
-          balance = CONFIG.initialBalance + totalPnl + activeTpPnl;
-        } else if (body.balance !== undefined && isFinite(Number(body.balance))) {
-          balance = Number(body.balance);
-        }
-
-        rebuildCoinLossHistory();
-        rewriteCsvFile();
-        persistState();
-        try {
-          fs.writeFileSync(HISTORY_FILE, JSON.stringify(history.slice(0, 500), null, 2), 'utf8');
-        } catch(e) {}
-
-        addLog(`💾 Bakiye ($${balance.toFixed(2)}), ${history.length} İşlem ve ${restoredPositions} Açık Pozisyon Kurtarıldı! (+${addedCount} yeni)`, 'RESTORE');
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, restored: history.length, restoredPositions, balance, added: addedCount }));
-        return;
-      }
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: "Geçersiz geçmiş verisi" }));
-      return;
-    } catch(err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: err.message }));
-      return;
-    }
-  }
 
   // 💾 JSON YEDEK İNDİRME
   if (pathname === '/api/backup-json') {
@@ -7069,7 +6808,7 @@ const server = http.createServer(async (req, res) => {
       initialBalance: CONFIG.initialBalance,
       config: CONFIG,
       stats: getStats(),
-      activePositions,
+      mainEngine: mainEngine.exportState(),
       dailyArchive,
       history
     };
@@ -7089,16 +6828,14 @@ const server = http.createServer(async (req, res) => {
       if (body && Array.isArray(body.history)) {
         history = body.history;
         dailyArchive = (body.dailyArchive && typeof body.dailyArchive === 'object') ? body.dailyArchive : {};
-        if (Array.isArray(body.activePositions)) {
-          activePositions = body.activePositions.slice(0, CONFIG.maxSlots);
-        }
+        activePositions = []; // eski motorun açık işlemleri yeni motora taşınmaz
         if (body.balance && !isNaN(body.balance)) {
           balance = parseFloat(body.balance);
         } else {
           const totalPnl = history.reduce((acc, h) => acc + (h.pnl || 0), 0);
-          const activeTpPnl = Array.isArray(activePositions) ? activePositions.reduce((acc, p) => acc + (p.tp1Pnl || 0) + (p.tp2Pnl || 0), 0) : 0;
-          balance = (body.initialBalance || CONFIG.initialBalance) + totalPnl + activeTpPnl;
+          balance = (body.initialBalance || CONFIG.initialBalance) + totalPnl;
         }
+        if (!mainEngine.importState(body.mainEngine)) mainEngine.reset(balance);
         rebuildCoinLossHistory();
         rewriteCsvFile();
         persistState();
@@ -7106,11 +6843,10 @@ const server = http.createServer(async (req, res) => {
           fs.writeFileSync(HISTORY_FILE, JSON.stringify(history.slice(0, 500), null, 2), 'utf8');
         } catch(e) {}
         try { runCourtSession(); } catch (e) {}
-        applyCircuitBreaker();
-        addLog(`📂 Yedek Dosyası Yüklendi: $${balance.toFixed(2)} Bakiye, ${history.length} İşlem, ${activePositions.length} Açık Pozisyon!`, 'RESTORE');
+        addLog(`📂 Yedek Dosyası Yüklendi: $${balance.toFixed(2)} Bakiye, ${history.length} İşlem, ${mainEngine.getStatus().positions.length} Açık Pozisyon!`, 'RESTORE');
         scheduleCloudBackup(true);
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, restored: history.length, restoredPositions: activePositions.length, balance }));
+        res.end(JSON.stringify({ ok: true, restored: history.length, restoredPositions: mainEngine.getStatus().positions.length, balance }));
         return;
       }
       res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -7134,34 +6870,6 @@ const server = http.createServer(async (req, res) => {
     const result = await pushToCloudVault(false);
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(result));
-    return;
-  }
-
-  if (pathname === '/api/close-position') {
-    const id = parsedUrl.searchParams.get('id');
-    const idx = activePositions.findIndex(p => p.id === id);
-    if (idx !== -1) {
-      const closed = activePositions.splice(idx, 1)[0];
-      try {
-        const pData = await fetchBinance(`/fapi/v1/ticker/price?symbol=${closed.symbol}`);
-        if (pData && pData.price) closed.currentPrice = parseFloat(pData.price);
-      } catch (e) {}
-      const isLong = closed.side === 'LONG';
-      const curMove = closed.entryPrice > 0
-        ? (isLong ? ((closed.currentPrice - closed.entryPrice) / closed.entryPrice) * 100 : ((closed.entryPrice - closed.currentPrice) / closed.entryPrice) * 100)
-        : 0;
-      const nom = (closed.margin || 0) * (closed.leverage || CONFIG.leverage || 15);
-      const maker = Number(CONFIG.makerRate) || 0.0002;
-      closed.grossPnl = nom * (curMove / 100);
-      closed.feeUsd = nom * (maker + CONFIG.feeRate);
-      closed.slipUsd = 0;
-      closed.pnl = closed.grossPnl - closed.feeUsd;
-      closed.roi = closed.margin > 0 ? (closed.pnl / closed.margin) * 100 : 0;
-      closeTrade(closed, "🛑 Manuel Kapatıldı");
-      persistState();
-    }
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true }));
     return;
   }
 
@@ -7194,7 +6902,7 @@ const server = http.createServer(async (req, res) => {
       rewriteCsvFile();
     } catch (e) {}
     try { resetCourtSession(); } catch (e) {}
-    persistState();
+    mainEngine.reset(balance);
     scheduleCloudBackup(true, true);
     addLog(`🧹 Bakiye $${balance.toFixed(2)} olarak ve işlem geçmişi tamamen sıfırlandı.`, 'RESET');
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -7262,7 +6970,7 @@ const server = http.createServer(async (req, res) => {
       if (hasNtfy) {
         const rNtfy = await sendNtfyNotification({
           title: '🔔 MARSCOIN BOT — Mobil Bildirim Aktif!',
-          message: `💰 Güncel Kasa: $${st.balance} (${st.totalTrades} işlem · %${st.winRate} WR)\n📊 Aktif Pozisyon: ${st.activeCount}/${CONFIG.maxSlots}\n🏁 İşlem sonuçlandığında anında bildirim alacaksın.`,
+          message: `💰 Güncel Kasa: ${st.equity} (${st.totalTrades} işlem · %${st.winRate} WR)\n📊 Açık Pozisyon: ${st.activeCount}\n🏁 İşlem sonuçlandığında anında bildirim alacaksın.`,
           priority: 4,
           tags: ['bell', 'rocket']
         });
@@ -7271,8 +6979,8 @@ const server = http.createServer(async (req, res) => {
       if (hasWa) {
         const testMsg = [
           '🤖 MARSCOIN BOT — WhatsApp Testi Başarılı!',
-          `💰 Güncel Kasa: $${st.balance} (${st.totalTrades} işlem · %${st.winRate} WR)`,
-          `📊 Aktif Pozisyon: ${st.activeCount}/${CONFIG.maxSlots}`,
+          `💰 Güncel Kasa: ${st.equity} (${st.totalTrades} işlem · %${st.winRate} WR)`,
+          `📊 Açık Pozisyon: ${st.activeCount}`,
           '🔔 İşlem sonuçlandığında özet mesajı anında buraya gelecek.'
         ].join('\n');
         const rWa = await sendWhatsAppMessage(testMsg);
@@ -7293,29 +7001,6 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (pathname === '/api/update-settings') {
-    const clean = sanitizeSettings({
-      slots: parsedUrl.searchParams.get('slots'),
-      margin: parsedUrl.searchParams.get('margin'),
-      riskPct: parsedUrl.searchParams.get('riskPct'),
-      lev: parsedUrl.searchParams.get('lev'),
-      sl: parsedUrl.searchParams.get('sl'),
-      be: parsedUrl.searchParams.get('be'),
-      moon: parsedUrl.searchParams.get('moon'),
-      tp1: parsedUrl.searchParams.get('tp1'),
-      tp2: parsedUrl.searchParams.get('tp2')
-    });
-    Object.assign(CONFIG, clean);
-    rememberUserRisk();
-    saveSettings();
-    applyCircuitBreaker();
-    scheduleCloudBackup(false);
-    addLog(`⚙️ Ayarlar kaydedildi: Slot ${CONFIG.maxSlots} | Risk %${CONFIG.riskPct} (Limitsiz Bileşik) | ${CONFIG.leverage}x | SL %${CONFIG.slPct}`, 'INFO');
-
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, config: CONFIG }));
-    return;
-  }
 
   if (pathname === '/api/trend/status') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -7414,8 +7099,9 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (pathname === '/' || pathname === '/index.html') {
+    const html = serveDashboardHtml(); // önce üret: hata olursa sayfa asılı kalmaz, 500 döner
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end(serveDashboardHtml());
+    res.end(html);
     return;
   }
 
@@ -7437,11 +7123,12 @@ const server = http.createServer(async (req, res) => {
   await restoreFromCloudVault();
   server.listen(PORT, () => {
     addLog(`🌐 Web Sunucusu hazır: http://localhost:${PORT}`);
-    addLog(`🚀 Moonshot 7/24 Bulut Test Laboratuvarı Başlatıldı! (Bakiye: $${balance.toFixed(2)} | V11.8 Shield-15m Pro)`);
+    addLog(`🚀 Moonshot 7/24 Bulut Test Laboratuvarı Başlatıldı! (Bakiye: $${balance.toFixed(2)} | 8 long + 8 short + trend)`);
     updateRadar();
-    setInterval(scanLoop, CONFIG.scanIntervalMs);
-    setInterval(fastRiskLoop, CONFIG.riskIntervalMs);
     setInterval(updateRadar, CONFIG.radarIntervalMs);
+    const tickMain = () => mainEngine.tick().catch(e => addLog(`1. sekme motoru hatası: ${e.message}`, 'WARN'));
+    setTimeout(tickMain, 30000);
+    setInterval(tickMain, 30000);
     if (trendLab) {
       setTimeout(() => trendLab.tick(), 20000); // Açılışta diğer motorların ilk taramasıyla çakışmasın
       setInterval(() => trendLab.tick(), 30000);
@@ -7468,6 +7155,5 @@ const server = http.createServer(async (req, res) => {
       } catch(e) {}
     }, 4 * 60 * 1000);
 
-    applyCircuitBreaker();
   });
 })();
