@@ -2,7 +2,8 @@
  * ============================================================================
  * 🔥 KOMBİ 2x (stopsuz sepet + günlük trend) — yalnızca simülasyon
  * ============================================================================
- * Diğer motorlardan bağımsız, ayrı $100 sanal kasa. İki parça aynı kasayı kullanır:
+ * Sepet + trend motoru. İki parça aynı kasayı kullanır. Varsayılan ayar eski Kombi sekmesinin 15+15 sepetidir
+ * (sekme 24.12.2026'da kaldırıldı); canlıda main_engine.js bunu 8+8 ayarıyla çalıştırır.
  *
  *  TREND (00:00 UTC / 03:00 TR): daily_trend_lab.js ile aynı kurallar. BTC 100 günlük ortalamasının
  *    üstündeyse son 30 günde yükselen büyük coinler LONG, değilse nakit. En çok kasanın 1 katı.
@@ -17,8 +18,6 @@
  * yıllık +%79, en büyük düşüş -%51, Sharpe 1.52 (%95 aralık 0.61..2.30), 72 ayın 32'si eksi.
  * Kurallar seçildikten sonra bakılan 1-23 Aralık 2026: -%6.7 (8 Ekim - 23 Aralık: -%2.5; Aralık funding'i 0 sayıldı).
  * Stopun kaldırılması eski veriye bakılarak seçildi: kârlılığı KANITLANMIŞ DEĞİLDİR.
- *
- * 1. sekme aynı motoru 8 long + 8 short ayarıyla, kendi kasasıyla ayrıca çalıştırır (main_engine.js).
  * ============================================================================
  */
 
@@ -531,18 +530,10 @@ function createLeveragedComboLab(deps) {
     };
   }
 
-  /** Yuvarlanmamış hesap: 1. sekmenin kasası ve pozisyon tablosu için */
+  /** Yuvarlanmamış hesap: ana kasa ve pozisyon tablosu için */
   const account = () => ({ started: state.startBalance > 0, liquidated: Boolean(state.liquidatedAt), settled: settled(), equity: state.equity, positions: state.positions.map((p) => ({ ...p, net: netOf(p) })) });
 
-  function buildCsvExport() {
-    const L = ['\uFEFFTip;Tarih;Parça;Koin;Yön;Giriş;Çıkış;Hareket (%);Net ($);Masraf ($);Funding ($);Kasa ($);BTC;Açıklama'];
-    for (const s of state.snapshots) L.push(['GÜN', s.day, '', '', '', '', '', '', '', '', '', s.equity, s.btc, ''].join(';'));
-    for (const t of state.closedTrades) L.push(['İŞLEM', `"${trDateTime(t.closedAt)}"`, t.sleeve, t.symbol, t.side, t.entryPrice, t.exitPrice, t.movePct, t.netUsd, t.costUsd, t.fundingUsd, '', '', `"${t.reason}"`].join(';'));
-    for (const d of state.decisions) L.push(['KARAR', `"${d.time}"`, d.sleeve, '', '', '', '', '', '', d.costUsd, '', d.equity, '', `"büyüklük ${d.gross}x | açılan: ${d.opened.join(' ')} | kapanan: ${d.closed.join(' ')} | ayarlanan: ${d.resized}"`].join(';'));
-    return L.join('\n') + '\n';
-  }
-
-  return { init, start, exportState, importState, tick, account, getPublicStatus, buildCsvExport };
+  return { init, start, exportState, importState, tick, account, getPublicStatus };
 }
 
 module.exports = { createLeveragedComboLab, pickBasket, CFG };

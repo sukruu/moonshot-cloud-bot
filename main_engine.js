@@ -1,8 +1,8 @@
 /**
- * 📡 1. SEKME MOTORU: 8 long + 8 short sepet + günlük trend (2x) — yalnızca simülasyon
+ * 📡 ANA MOTOR: 8 long + 8 short sepet + günlük trend (2x) — yalnızca simülasyon
  *
- * Kurallar leveraged_combo_lab.js ile aynı, sepet 15+15 yerine 8+8. Ayrı bir kasa açmaz: 1. sekmenin mevcut
- * kasasından devam eder ve kapanan her işlemi 1. sekmenin geçmişine yazar.
+ * Kurallar leveraged_combo_lab.js ile aynı, sepet 15+15 yerine 8+8. Ayrı bir kasa açmaz: sayfanın mevcut
+ * kasasından devam eder ve kapanan her işlemi sayfanın geçmişine yazar.
  *   kasa (kapanan işlemler) = başlangıç + geçmişe yazılan net sonuçlar
  *   gösterilen kasa         = kasa + açık pozisyonların neti
  *
@@ -21,7 +21,7 @@ const sideOf = (p) => (p.qty > 0 ? 'LONG' : 'SHORT');
 const signed = (v) => `${v < 0 ? '-' : '+'}%${Math.abs(v).toFixed(1)}`;
 const tag = (p) => `[${SLEEVES[p.sleeve].label} ${sideOf(p)} | ${SLEEVES[p.sleeve].days}g ${signed(p.signalPct || 0)}]`;
 
-/** Kapanan pozisyon -> 1. sekme geçmiş kaydı. ROI, 2x teminata göredir. */
+/** Kapanan pozisyon -> geçmiş kaydı. ROI, 2x teminata göredir. */
 function toHistoryRecord(p) {
   const notional = Math.abs(p.qty) * p.entryPrice, margin = notional / 2;
   return {
@@ -35,12 +35,12 @@ function toHistoryRecord(p) {
 }
 
 /**
- * host: 1. sekmenin sunucudaki kasası — getBalance, setBalance, addTrade, save, onDecision ve
+ * host: sunucudaki kasa — getBalance, setBalance, addTrade, save, onDecision ve
  * closeLegacyPositions (eski motordan açık kalanları kapatır; hepsi kapandıysa true).
  */
 function createMainEngine({ host, ...deps }) {
   const lab = createLeveragedComboLab({
-    ...deps, config: CONFIG, stateFile: 'main_engine_state.json', title: '📡 [1. SEKME]',
+    ...deps, config: CONFIG, stateFile: 'main_engine_state.json', title: '📡 [8+8]',
     onTradeClosed: (p) => host.addTrade(toHistoryRecord(p)),
     onDecision: host.onDecision,
     onStateChanged: () => { host.setBalance(lab.account().settled); host.save(); }

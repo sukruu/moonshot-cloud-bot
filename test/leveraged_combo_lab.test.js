@@ -164,8 +164,8 @@ test('yeniden başlatınca ve bulut yedeğinden durum aynen döner; bozuk yedek 
   assert.equal(C.importState({ positions: [] }), false); assert.equal(C.importState(null), false); assert.equal(C.exportState().equity, a.equity);
 });
 
-test('durum okumak ve CSV almak hiçbir şeyi değiştirmez', async () => {
-  const { L } = lab(market(), T_BASKET); await L.tick(); const a = JSON.stringify(L.exportState()); L.getPublicStatus(); assert.match(L.buildCsvExport(), /SEPET/); assert.equal(JSON.stringify(L.exportState()), a);
+test('durum okumak hiçbir şeyi değiştirmez', async () => {
+  const { L } = lab(market(), T_BASKET); await L.tick(); const a = JSON.stringify(L.exportState()); L.getPublicStatus(); assert.equal(JSON.stringify(L.exportState()), a);
 });
 
 test('ayarlanabilir sepet: 8 long + 8 short kurar, sıralaması ilk 13 dışına çıkanı bırakır', async () => {

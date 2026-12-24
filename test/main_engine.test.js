@@ -8,7 +8,7 @@ const { DAY, T_BASKET, T_TREND, market } = require('./fake_market');
 
 const near = (a, b, eps, msg) => assert.ok(Math.abs(a - b) <= eps, `${msg || ''} ${a} ≈ ${b}`);
 
-/** 1. sekmenin sunucudaki kasası ve geçmişi */
+/** Sunucudaki kasa ve geçmiş */
 function setup(m, startMs, { balance = 132.38, legacy = [] } = {}) {
   const t = { now: startMs }, dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'main-'));
   const host = {
