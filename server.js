@@ -13,6 +13,11 @@ const fs = require('fs');
 const path = require('path');
 
 const PORT = process.env.PORT || 3000;
+
+// Eski adresteki ikinci sunucu: buradan sonrası (motor, yedek, bildirim) orada hiç çalışmaz
+const { isOldAddress, serveRedirect } = require('./old_address');
+if (isOldAddress(process.env)) return serveRedirect(PORT);
+
 const DATA_DIR = __dirname;
 const HISTORY_FILE = path.join(DATA_DIR, 'trades_history.json');
 const CSV_FILE = path.join(DATA_DIR, 'trades_history.csv');
