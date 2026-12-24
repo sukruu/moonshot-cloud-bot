@@ -45,6 +45,21 @@ try {
   console.error('BTC-Nötr Sepet modülü yüklenemedi:', e && e.message);
 }
 
+// 📈 Günlük Trend Lab: ayrı $100 sanal kasa, günde 1 karar (kurallar daily_trend_lab.js içinde)
+let trendLab = null;
+try {
+  const { createDailyTrendLab } = require('./daily_trend_lab');
+  trendLab = createDailyTrendLab({
+    dataDir: DATA_DIR,
+    fetchBinance: (u) => fetchBinance(u),
+    isExcludedSymbol: (s) => NON_CRYPTO_OR_STABLE_EXACT.has(s),
+    onStateChanged: () => scheduleCloudBackup(false),
+    addMainLog: (m, t) => addLog(m, t)
+  });
+} catch (e) {
+  console.error('Günlük Trend modülü yüklenemedi:', e && e.message);
+}
+
 // --- EKRAN 1 BİREBİR AYARLARI (MARSCOIN V11.6 SHIELD-15M PRO — GERÇEK BİNANCE 15M · 2.2R TP · 60DK ZARAR SOĞUMA · BTC 15M/24S KALKANI · NO-BE RUNNER · GİST BULUT YEDEK) ---
 let CONFIG = {
   initialBalance: 100.0,     // Bakiye 100 Dolar
@@ -809,6 +824,7 @@ function initStorage() {
     try { runCourtSession(); } catch (e) {}
     rewriteCsvFile();
     if (neutralBasket) { try { neutralBasket.init(); } catch (e) {} }
+    if (trendLab) trendLab.init();
   } catch (err) {
     addLog(`Dosya okuma: ${err.message}`, 'WARN');
   }
@@ -995,6 +1011,7 @@ function buildCloudBackupPayload() {
     dailyArchive,
     circuitRecoveryArmed,
     neutralBasket: neutralBasket ? neutralBasket.exportState() : null,
+    trendLab: trendLab ? trendLab.exportState() : null,
     history: history.slice(0, 500)
   };
 }
@@ -1121,6 +1138,7 @@ async function restoreFromCloudVault() {
     if (neutralBasket && body.neutralBasket && typeof body.neutralBasket === 'object') {
       try { neutralBasket.importState(body.neutralBasket); } catch (e) {}
     }
+    if (trendLab && body.trendLab) trendLab.importState(body.trendLab);
     if (body.resetEpoch) resetEpoch = body.resetEpoch;
     if (body.initialBalance && !isNaN(body.initialBalance)) CONFIG.initialBalance = parseFloat(body.initialBalance);
     if (body.balance !== undefined && !isNaN(body.balance)) {
@@ -6514,6 +6532,7 @@ function serveDashboardHtml() {
       <button class="tab-btn active" id="tabLive" onclick="switchView('liveView')">📡 1. CANLI SİMÜLASYON</button>
       <button class="tab-btn" id="tabNeutral" onclick="switchView('neutralBasketView')" style="color:#a78bfa;">⚖️ 2. BTC-NÖTR SEPET LAB</button>
       <button class="tab-btn" id="tabRadar" onclick="switchView('scanner15mView')" style="color:#38bdf8;">⏪ 3. 15DK REPLAY & EXCEL AKTARICI</button>
+      <button class="tab-btn" id="tabTrend" onclick="switchView('trendLabView')" style="color:var(--green);">📈 4. GÜNLÜK TREND LAB</button>
     </div>
 
     <div class="dashboard" id="liveView">
@@ -6895,6 +6914,56 @@ function serveDashboardHtml() {
       </div>
     </div>
 
+    <style>#trendLabView .perf-mini-card > span { display:block; }</style>
+    <div id="trendLabView" style="display:none; width:100%; margin-top:8px;">
+      <div class="panel" style="width:100%; max-width:100%; margin-bottom:12px;">
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:10px;">
+          <div style="flex:1; min-width:260px;">
+            <h2 style="margin:0; color:var(--green);">📈 GÜNLÜK TREND LAB (SİMÜLASYON)</h2>
+            <div style="font-size:12px; color:var(--muted); margin-top:4px;">
+              Diğer sekmelerden bağımsız <b>$100 sanal kasa</b>. Günde bir kez, 03:00'te karar verir. En hacimli 20 coinden son 30 günde yükselenleri alır; BTC 100 günlük ortalamasının altındaysa nakitte bekler. Short yok.
+            </div>
+            <div style="font-size:12px; color:var(--amber); margin-top:6px;">
+              ⚠️ Kârlılığı kanıtlanmış değil. Geçmiş sınavda (Tem 2024 – Kas 2026) yıllık +%8,5 getiri, -%27 düşüş. Kurallar bilerek donduruldu; ayar düğmesi yok.
+            </div>
+            <div id="tlMeta" style="font-size:11px; color:var(--muted); margin-top:6px;">Durum yükleniyor...</div>
+          </div>
+          <a href="/api/trend/download-csv" class="theme-toggle-btn" style="text-decoration:none;">📥 Trend CSV</a>
+        </div>
+        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(165px, 1fr)); gap:8px; margin-top:12px;">
+          <div class="perf-mini-card" style="padding:10px;"><span class="perf-mini-label">KASA</span><span class="perf-mini-val" id="tlEquity" style="font-size:18px;">-</span><span id="tlRoi" style="font-size:11px; color:var(--muted);">-</span></div>
+          <div class="perf-mini-card" style="padding:10px;"><span class="perf-mini-label">AYNI SÜREDE BTC</span><span class="perf-mini-val" id="tlBtcHold" style="font-size:16px;">-</span><span id="tlDays" style="font-size:11px; color:var(--muted);">-</span></div>
+          <div class="perf-mini-card" style="padding:10px;"><span class="perf-mini-label">EN BÜYÜK DÜŞÜŞ</span><span class="perf-mini-val" id="tlDd" style="font-size:16px;">-</span><span id="tlCurDd" style="font-size:11px; color:var(--muted);">-</span></div>
+          <div class="perf-mini-card" style="padding:10px;"><span class="perf-mini-label">BTC FİLTRESİ</span><span class="perf-mini-val" id="tlBtc" style="font-size:15px;">-</span><span id="tlBtcSub" style="font-size:11px; color:var(--muted);">-</span></div>
+          <div class="perf-mini-card" style="padding:10px;"><span class="perf-mini-label">PİYASADAKİ PARA</span><span class="perf-mini-val" id="tlExp" style="font-size:16px;">-</span><span id="tlTrades" style="font-size:11px; color:var(--muted);">-</span></div>
+          <div class="perf-mini-card" style="padding:10px;"><span class="perf-mini-label">MASRAF / FUNDING</span><span class="perf-mini-val" id="tlCost" style="font-size:14px;">-</span><span style="font-size:11px; color:var(--muted);">Kasaya işlenmiş</span></div>
+        </div>
+      </div>
+      <div class="panel" style="width:100%; max-width:100%; margin-bottom:12px;">
+        <h2 style="margin:0 0 8px 0;">AÇIK POZİSYONLAR</h2>
+        <div style="overflow-x:auto;"><table>
+          <thead><tr><th>Koin</th><th>30 gün</th><th>Tutar</th><th>Ağırlık</th><th>Giriş / Anlık</th><th>Net</th><th>Funding</th><th>Açılış</th></tr></thead>
+          <tbody id="tbodyTlPos"><tr><td colspan="8" style="text-align:center;color:var(--muted);padding:14px;">İlk karar bekleniyor...</td></tr></tbody>
+        </table></div>
+      </div>
+      <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(min(420px, 100%), 1fr)); gap:12px;">
+        <div class="panel" style="width:100%; max-width:100%;">
+          <h2 style="margin:0 0 8px 0;">GÜNLÜK KARARLAR</h2>
+          <div style="overflow:auto; max-height:320px;"><table>
+            <thead><tr><th>Gün</th><th>BTC filtresi</th><th>Açılan</th><th>Kapanan</th><th>Ayarlanan</th><th>Kasa</th></tr></thead>
+            <tbody id="tbodyTlDec"></tbody>
+          </table></div>
+        </div>
+        <div class="panel" style="width:100%; max-width:100%;">
+          <h2 style="margin:0 0 8px 0;">KAPANAN İŞLEMLER</h2>
+          <div style="overflow:auto; max-height:320px;"><table>
+            <thead><tr><th>Kapanış</th><th>Koin</th><th>Hareket</th><th>Net</th><th>Neden</th></tr></thead>
+            <tbody id="tbodyTlClosed"></tbody>
+          </table></div>
+        </div>
+      </div>
+    </div>
+
     <div id="scanner15mView" style="display:none; width:100%; margin-top:8px;">
       <!-- ⏪ TÜM BİNANCE GEÇMİŞ REPLAY & LONG vs SHORT EXCEL AKTARICI -->
       <div class="panel" style="border:1px solid rgba(56,189,248,0.35);">
@@ -6991,6 +7060,12 @@ function serveDashboardHtml() {
       if (live) live.style.display = id === 'liveView' ? '' : 'none';
       if (neutral) neutral.style.display = id === 'neutralBasketView' ? 'block' : 'none';
       if (radar) radar.style.display = id === 'scanner15mView' ? 'block' : 'none';
+      var trend = document.getElementById('trendLabView');
+      if (trend) trend.style.display = id === 'trendLabView' ? 'block' : 'none';
+      var tabTrend = document.getElementById('tabTrend');
+      if (tabTrend) tabTrend.classList.toggle('active', id === 'trendLabView');
+      clearInterval(trendLabTimer);
+      if (id === 'trendLabView') { loadTrendLab(); trendLabTimer = setInterval(loadTrendLab, 15000); }
       var tabLive = document.getElementById('tabLive');
       var tabNeutral = document.getElementById('tabNeutral');
       var tabRadar = document.getElementById('tabRadar');
@@ -7003,6 +7078,46 @@ function serveDashboardHtml() {
       if (id === 'neutralBasketView') {
         fetch('/api/neutral/status').then(function(r){ return r.json(); }).then(function(d){ renderNeutralBasket(d); }).catch(function(){});
       }
+    }
+    var trendLabTimer = null;
+    function loadTrendLab() {
+      fetch('/api/trend/status').then(function(r){ return r.json(); }).then(renderTrendLab).catch(function(){
+        document.getElementById('tlMeta').innerText = 'Durum alınamadı, tekrar denenecek.';
+      });
+    }
+    function renderTrendLab(d) {
+      if (!d || !d.stats) { document.getElementById('tlMeta').innerText = 'Modül yüklenemedi.'; return; }
+      var s = d.stats;
+      var set = function(id, txt, clr) { var el = document.getElementById(id); if (el) { el.innerText = txt; if (clr) el.style.color = clr; } };
+      var tone = function(v) { return v > 0 ? 'var(--green)' : (v < 0 ? 'var(--red)' : 'var(--text)'); };
+      var usd = function(v, n) { return (v < 0 ? '-$' : '+$') + Math.abs(v).toFixed(n === undefined ? 2 : n); };
+      var pct = function(v, n) { return (v < 0 ? '-%' : '+%') + Math.abs(v).toFixed(n === undefined ? 2 : n); };
+      var coin = function(x) { return String(x).replace('USDT', ''); };
+      var list = function(a) { return a && a.length ? a.map(coin).join(', ') : '-'; };
+      set('tlMeta', 'Başlangıç: ' + d.startedStr + ' · Sonraki karar: ' + d.nextDecisionStr + (d.lastError ? ' · ⚠️ ' + d.lastError : ''));
+      set('tlEquity', '$' + s.equity.toFixed(2), tone(s.pnlUsd));
+      set('tlRoi', usd(s.pnlUsd) + ' (' + pct(s.roiPct) + ')');
+      set('tlBtcHold', pct(s.btcHoldPct), tone(s.btcHoldPct));
+      set('tlDays', d.daysRunning + ' gündür çalışıyor');
+      set('tlDd', '-%' + s.maxDdPct.toFixed(2));
+      set('tlCurDd', 'Şu an: -%' + s.currentDdPct.toFixed(2) + ' · Zirve: $' + s.peakEquity.toFixed(2));
+      if (d.btc) {
+        set('tlBtc', d.btc.ok ? 'AÇIK: alım serbest' : 'KAPALI: nakit', d.btc.ok ? 'var(--green)' : 'var(--amber)');
+        set('tlBtcSub', 'Kapanış $' + Math.round(d.btc.close) + ' · 100g ort. $' + Math.round(d.btc.sma));
+      }
+      set('tlExp', '%' + s.exposurePct.toFixed(1));
+      set('tlTrades', s.openCount + ' açık · ' + s.closedCount + ' kapanan (' + s.wins + ' kârlı)');
+      set('tlCost', '-$' + s.totalCostUsd.toFixed(2) + ' / ' + usd(s.totalFundingUsd, 3));
+      var empty = function(n, t) { return '<tr><td colspan="' + n + '" style="text-align:center;color:var(--muted);padding:14px;">' + t + '</td></tr>'; };
+      document.getElementById('tbodyTlPos').innerHTML = d.positions.length ? d.positions.map(function(p) {
+        return '<tr><td><b>' + coin(p.symbol) + '</b></td><td>' + pct(p.momPct, 1) + '</td><td>$' + p.notional.toFixed(2) + '</td><td>%' + p.weightPct.toFixed(1) + '</td><td style="font-size:10px;">' + radarNum(p.entryPrice) + ' ➔ ' + radarNum(p.currentPrice) + '</td><td style="font-weight:700;color:' + tone(p.netUsd) + ';">' + usd(p.netUsd) + ' (' + pct(p.movePct, 1) + ')</td><td>' + usd(p.fundingUsd, 3) + '</td><td style="font-size:10px;">' + p.openedAt + '</td></tr>';
+      }).join('') : empty(8, d.btc ? (d.btc.ok ? 'Şartı sağlayan coin yok.' : 'BTC ortalamasının altında, nakitte bekliyor.') : 'İlk karar bekleniyor...');
+      document.getElementById('tbodyTlDec').innerHTML = d.decisions.length ? d.decisions.map(function(x) {
+        return '<tr><td>' + x.day + '</td><td>' + (x.btcOk ? 'Açık' : 'Kapalı') + '</td><td>' + list(x.opened) + '</td><td>' + list(x.closed) + '</td><td>' + list(x.resized) + '</td><td>$' + Number(x.equity).toFixed(2) + '</td></tr>';
+      }).join('') : empty(6, 'Henüz karar yok.');
+      document.getElementById('tbodyTlClosed').innerHTML = d.closedTrades.length ? d.closedTrades.map(function(t) {
+        return '<tr><td style="font-size:10px;">' + t.closedAt + '</td><td><b>' + coin(t.symbol) + '</b></td><td>' + pct(t.movePct, 1) + '</td><td style="font-weight:700;color:' + tone(t.netUsd) + ';">' + usd(t.netUsd) + '</td><td style="font-size:11px;">' + t.reason + '</td></tr>';
+      }).join('') : empty(5, 'Henüz kapanan işlem yok.');
     }
     function renderNeutralBasket(nb) {
       if (!nb || !nb.stats) return;
@@ -9077,6 +9192,23 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (pathname === '/api/trend/status') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(trendLab ? trendLab.getPublicStatus() : { ok: false, error: 'Modül aktif değil' }));
+    return;
+  }
+
+  if (pathname === '/api/trend/download-csv') {
+    const buf = Buffer.from(trendLab ? trendLab.buildCsvExport() : '\uFEFFTip\n', 'utf8');
+    res.writeHead(200, {
+      'Content-Type': 'text/csv; charset=utf-8',
+      'Content-Disposition': 'attachment; filename="moonshot_gunluk_trend.csv"',
+      'Content-Length': buf.length
+    });
+    res.end(buf);
+    return;
+  }
+
   if (pathname === '/api/daily-summary') {
     const days = buildDailySummary(history);
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -9172,6 +9304,10 @@ const server = http.createServer(async (req, res) => {
       setTimeout(() => { neutralBasket.tickScheduler().catch(() => {}); }, 8000);
       setInterval(() => { neutralBasket.tickScheduler().catch(() => {}); }, 30000);
       setInterval(() => { neutralBasket.updateMarkToMarket().catch(() => {}); }, 5000);
+    }
+    if (trendLab) {
+      setTimeout(() => trendLab.tick(), 20000); // Açılışta diğer motorların ilk taramasıyla çakışmasın
+      setInterval(() => trendLab.tick(), 30000);
     }
 
     // ☁️ 10 Dakikalık Bulut Yedek Güvenlik Senkronu
