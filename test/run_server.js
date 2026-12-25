@@ -22,7 +22,7 @@ global.fetch = async (url, o = {}) => {
     return json({ files: { 'moonshot_state.json': { content: fs.readFileSync('gist.json', 'utf8') } } });
   }
   if (url.includes('ntfy')) { fs.appendFileSync('bildirim.txt', String(o.body).replace(/\\n/g, ' ') + '\\n'); return json({}); }
-  if (url.includes('/fapi/')) return json(await binance(url));
+  if (url.includes('/fapi/') || url.includes('/futures/data/')) return json(await binance(url));
   throw new Error('test: ağ kapalı');
 };`;
 

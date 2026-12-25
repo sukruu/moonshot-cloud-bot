@@ -1,23 +1,26 @@
 /**
- * 📡 ANA MOTOR: 8 long + 8 short sepet + günlük trend (toplam en çok 4x) — yalnızca simülasyon
+ * 📡 ANA MOTOR: 8 long + 8 short sepet + trend + BTC/ETH yönü (toplam en çok 4x) — yalnızca simülasyon
  *
- * Kurallar leveraged_combo_lab.js ile aynı; farkı: sepet 15+15 yerine 8+8, %60 kârda satış ve iki kat büyüklük (sepet kasanın 2 katı,
- * trend en çok 2 katı; 25.12.2026'da kullanıcı istedi). Ayrı bir kasa açmaz: sayfanın mevcut kasasından devam eder ve kapanan her işlemi sayfanın geçmişine yazar.
+ * Kurallar leveraged_combo_lab.js ile aynı; farkı: sepet 15+15 yerine 8+8 ve kasanın 2 katı, %60 kârda satış, sıralamada kalabalık puanı,
+ * trendin yanında BTC/ETH'de iki yönlü 1 katlık bölüm. Ayrı bir kasa açmaz: sayfanın mevcut kasasından devam eder ve kapanan her işlemi
+ * sayfanın geçmişine yazar.
  *   kasa (kapanan işlemler) = başlangıç + geçmişe yazılan net sonuçlar
  *   gösterilen kasa         = kasa + açık pozisyonların neti
  *
- * Geçmiş test (bu kodla; mumlar gerçek, Aralık 2026 funding'i tahmini): Şub 2021 – Haz 2024 yılda +%231, Tem 2024 – 24 Ara 2026
- * yılda +%193, en büyük düşüş -%66 (Ocak 2024'te başlasa -%78); 8 Ekim – 24 Aralık 2026: -%12. Düşüşler 4 saatte bir ölçüldü,
- * gerçekte biraz daha derin olabilir. leverage 8 olsa kasa Temmuz 2025'te batıyordu.
- * %60 kuralı yaklaşık 80 sürüm denenerek seçildi: kârlılığı KANITLANMIŞ DEĞİLDİR. Canlı sonuca bakıp sık sık değiştirme.
+ * Geçmiş test (bu kodla; mumlar gerçek, Aralık 2026 funding'i tahmini), $100'ün dönem sonu değeri ve en büyük düşüş, önceki sürümle:
+ *   Şub 2021 – Haz 2024: $6105, -%55 (önceki $5947, -%65) · Tem 2024 – 24 Ara 2026: $8205, -%69 (önceki $1436, -%66)
+ *   Ocak 2024'te başlasa -%72 · 8 Ekim – 24 Aralık 2026: +%32 ile +%45 arası, başlangıç saatine göre
+ *   BTC'nin düştüğü 30 günlük dönemlerin %66'sı kârlı (önceki %51), yükseldiklerinin %64'ü (önceki %69)
+ * Düşüşler 4 saatte bir ölçüldü, gerçekte biraz daha derin olabilir.
+ * Kalabalık puanı 11 ölçü, %60 kuralı yaklaşık 80 sürüm denenerek seçildi: kârlılığı KANITLANMIŞ DEĞİLDİR. Canlı sonuca bakıp sık sık değiştirme.
  */
 
 const { createLeveragedComboLab } = require('./leveraged_combo_lab');
 
 // candidatePool geniş: likit coin sayısı 130'u geçince dar liste, geçmiş testte alınan bazı coinleri hiç görmüyordu
-// name eski kayıtlarla aynı kalsın diye değişmez; büyüklüğü leverage belirler (4 = sepet 2 kat + trend en çok 2 kat)
-const CONFIG = Object.freeze({ name: 'TAB1_8X8_2X', kTop: 8, bufferRank: 13, candidatePool: 400, initialBalance: 0, takeProfit: 0.6, leverage: 4 });
-const SLEEVES = { TREND: { strategy: 'TREND30', label: 'Trend', days: 30 }, SEPET: { strategy: 'SEPET8', label: 'Sepet 8+8', days: 14 } };
+// name eski kayıtlarla aynı kalsın diye değişmez; leverage = sizes toplamı: hepsi açıkken kasanın en çok 4 katı
+const CONFIG = Object.freeze({ name: 'TAB1_8X8_2X', kTop: 8, bufferRank: 13, candidatePool: 400, initialBalance: 0, takeProfit: 0.6, crowdWeight: 1, leverage: 4, sizes: Object.freeze({ TREND: 1, SEPET: 2, YON: 1 }) });
+const SLEEVES = { TREND: { strategy: 'TREND30', label: 'Trend', days: 30 }, SEPET: { strategy: 'SEPET8', label: 'Sepet 8+8', days: 14 }, YON: { strategy: 'YON', label: 'BTC/ETH yön', days: 30 } };
 
 const round = (v, d) => Number(Number(v).toFixed(d));
 const sideOf = (p) => (p.qty > 0 ? 'LONG' : 'SHORT');

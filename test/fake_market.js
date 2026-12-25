@@ -20,6 +20,7 @@ function market({ btcUp = true } = {}) {
     if (url.includes('ticker/price')) return syms.map((x) => ({ symbol: x, price: String(m.price(x, clock())) }));
     if (url.includes('premiumIndex')) return syms.map((x) => ({ symbol: x, lastFundingRate: String(m.premium[x] || 0.0001) }));
     if (url.includes('fundingRate')) return m.funding.filter((f) => f.symbol === s && f.fundingTime >= Number(q.get('startTime')));
+    if (url.includes('globalLongShortAccountRatio')) return [{ symbol: s, longShortRatio: String((m.crowd && m.crowd[s]) || 1.5), timestamp: clock() - (m.crowdOld && m.crowdOld.has(s) ? 26 : 0) * 3600000 - 120000 }];
     if (url.includes('klines')) {
       const step = q.get('interval') === '4h' ? H4 : DAY, end = Number(q.get('endTime')), rows = [];
       const vol = (m.volume[s] || 9e7) * (step / DAY);

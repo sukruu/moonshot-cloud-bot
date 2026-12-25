@@ -19,8 +19,12 @@ test('ana sayfa açılır; betiği geçerlidir ve kullandığı her öğe sayfad
   const html = await r.text();
   assert.match(html, /AÇIK POZİSYONLAR/);
   assert.doesNotMatch(html, /TREND LAB|KOMBİ|tab-btn|TÜM ZAMANLAR|dailySummary/);
-  const size = `kasanın ${CONFIG.leverage / 2} katı`; // sayfadaki kural yazısı motorun gerçek büyüklüğünü söylemeli
-  assert.ok(html.includes(`Toplamı ${size}.`) && html.includes(`En çok ${size}.`), size);
+  // sayfadaki kural yazısı motorun gerçek ayarlarını söylemeli
+  const rule = (name) => (html.match(new RegExp(`<b>${name}</b> <span class="rule-when">[\\s\\S]*?</div>`)) || [''])[0], { TREND, SEPET, YON } = CONFIG.sizes;
+  assert.ok(rule('Sepet').includes(`Toplamı kasanın ${SEPET} katı.`), 'sepet'); assert.ok(rule('Trend').includes(`En çok kasanın ${TREND} katı.`), 'trend');
+  assert.ok(rule('BTC/ETH yönü').includes(`En çok kasanın ${YON} katı.`), 'yön'); assert.match(rule('BTC/ETH yönü'), /düşerken short/);
+  assert.equal(CONFIG.crowdWeight > 0, /Çoğunluğun long olduğu/.test(rule('Sepet')), 'kalabalık kuralı');
+  assert.equal(TREND + SEPET + YON, CONFIG.leverage);
   const ids = new Set([...html.matchAll(/\bid="([\w-]+)"/g)].map((m) => m[1]));
   const scripts = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]).filter((s) => s.trim());
   assert.ok(scripts.length > 0);

@@ -22,6 +22,6 @@ for (const env of [{ RENDER_EXTERNAL_HOSTNAME: OLD }, { RENDER_EXTERNAL_URL: `ht
 
 test('asıl adreste motor her zamanki gibi çalışır ve yedek alır', async (t) => {
   const s = await runServer(t, { gist: gist(), env: { RENDER_EXTERNAL_HOSTNAME: MAIN, RENDER_EXTERNAL_URL: `https://${MAIN}` } });
-  await s.until((x) => x.engine.positions.length === 16, 'motorun çalışması');
-  await s.until(() => s.gist().mainEngine?.positions.length === 16, 'yedeğin yazılması');
+  await s.until((x) => x.engine.positions.length === 18, 'motorun çalışması');
+  await s.until(() => s.gist().mainEngine?.positions.length === 18, 'yedeğin yazılması');
 });

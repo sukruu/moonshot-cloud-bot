@@ -10,7 +10,7 @@ const { createMainEngine } = require('../main_engine');
 const PASSWORD = 'deneme şifresi 1', env = { ADMIN_PASSWORD: PASSWORD };
 const trade = (id, x = {}) => ({ id, time: '10:00:00', dateFullStr: '20.12.2026 10:00:00', symbol: 'AAAUSDT', side: 'LONG', entryPrice: 1, exitPrice: 1.1, durationMin: 60, mfe: 1, mae: 1, pnl: 10.79, roi: 5, exitReason: 'Sıralamadan çıktı', radarTag: '[Sepet 8+8 LONG | 14g +%5.0]', ...x });
 const backup = (x = {}) => ({ version: 'V12.0', balance: 132.38, initialBalance: 100, activePositions: [], dailyArchive: {}, history: [3, 2, 1].map((i) => trade(i)), ...x });
-const bal = (s) => Number(s.stats.balance);
+const bal = (s) => Math.round(Number(s.stats.balance) * 1e6) / 1e6; // toplama sırasından gelen 1e-13'lük yuvarlama farkı sayılmaz
 
 test('yedek okunamazsa motor bekler ve yedeğe dokunmaz; okununca kasa ve geçmiş geri gelir', async (t) => {
   const s = await runServer(t, { gist: backup(), gistDown: true, env });
@@ -19,17 +19,17 @@ test('yedek okunamazsa motor bekler ve yedeğe dokunmaz; okununca kasa ve geçmi
   assert.equal(x.cloudVault.restorePending, true);
   assert.equal(x.engine.positions.length, 0, 'yedek yokken işlem açılmaz');
   s.setGistDown(false);
-  x = await s.until((y) => y.engine.positions.length === 16, 'yedekten sonra motorun başlaması');
+  x = await s.until((y) => y.engine.positions.length === 18, 'yedekten sonra motorun başlaması');
   assert.equal(bal(x), 132.38); assert.equal(x.history.length, 3); assert.equal(x.cloudVault.restorePending, false);
   await s.until((y) => y.cloudVault.pushCount > 0, 'yeni yedek');
-  assert.equal(s.gist().history.length, 3); assert.equal(s.gist().balance, 132.38);
+  assert.equal(s.gist().history.length, 3); assert.ok(Math.abs(s.gist().balance - 132.38) < 1e-6);
 });
 
 test('yedek okunamazken şifreyle sıfırlama yeni kasayı başlatır, eski yedek geri gelip üstüne yazmaz', async (t) => {
   const s = await runServer(t, { gist: backup(), gistDown: true, env });
   assert.equal((await s.post('/api/reset-balance?amount=100', {}, PASSWORD)).status, 200);
   s.setGistDown(false);
-  await s.until((y) => y.engine.positions.length === 16 && y.cloudVault.pushCount > 0, 'sıfırdan başlama');
+  await s.until((y) => y.engine.positions.length === 18 && y.cloudVault.pushCount > 0, 'sıfırdan başlama');
   assert.equal(bal(await s.status()), 100); assert.equal(s.gist().history.length, 0);
 });
 
@@ -110,13 +110,18 @@ test('dosyadan yüklenen yedek, kaldırılan kasaların kayıtlarını ve başla
   assert.deepEqual(b.trendLab, old); assert.equal(b.initialBalance, 200); assert.equal(b.stats.equityPnl, '10.00');
 });
 
+test('bağlantı testi, sepetin kullandığı long/short oranına ulaşılıp ulaşılmadığını da gösterir', async (t) => {
+  const s = await runServer(t, { gist: backup(), env }), x = await (await fetch(s.url + '/api/test-fetch')).json();
+  assert.deepEqual(x.mirrorTests.filter((m) => m.type === 'oran').map((m) => m.ok), [true, true]);
+});
+
 test('kâr al satışı geçmişe yazılır, telefona bildirilir ve sayfada kural olarak yazar', async (t) => {
   const m = market({ btcUp: false }); let kasa = 100;
   const E = createMainEngine({ dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'kar-')), fetchBinance: m.fetch(() => Date.now()), pause: async () => {}, host: { getBalance: () => kasa, setBalance: (v) => { kasa = v; }, closeLegacyPositions: async () => true, addTrade() {}, onDecision() {}, save() {} } });
   await E.tick();
   const state = E.exportState(), p = state.positions.find((x) => x.sleeve === 'SEPET' && x.qty > 0); p.entryPrice /= 2; p.firstPrice = p.entryPrice; p.qty *= 2; // %100 kârda
   const s = await runServer(t, { gist: backup({ mainEngine: state }), env }), x = await s.until((y) => y.history.some((h) => h.exitReason === 'Kâr al +%60'), 'kâr al satışı');
-  const h = x.history[0]; assert.equal(h.symbol, p.symbol); assert.ok(h.pnl > 0); assert.equal(x.engine.positions.length, 15);
+  const h = x.history[0]; assert.equal(h.symbol, p.symbol); assert.ok(h.pnl > 0); assert.equal(x.engine.positions.length, 17);
   await wait(300);
   const msg = s.sent().filter((l) => l.includes(p.symbol)); assert.equal(msg.length, 1); assert.match(msg[0], /Kâr al \+%60/);
   const html = await (await fetch(s.url + '/')).text(); assert.match(html, /🎯 Kâr al %60/, 'geçmiş tablosu'); assert.match(html, /<b>Kâr al<\/b>/, 'kurallar');

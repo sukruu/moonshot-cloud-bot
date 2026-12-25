@@ -596,6 +596,7 @@ function formatWaEngine(radarTag, strategy) {
   const tag = String(radarTag || '');
   if (strategy === 'SEPET8') return '⚖️ Sepet 8+8';
   if (strategy === 'TREND30') return '📈 Trend';
+  if (strategy === 'YON') return '🧭 BTC/ETH yön';
   if (strategy === 'BB_MR' || tag.includes('BB DÖNÜŞ')) return '🧲 BB Dönüş 2.2R';
   if (strategy === 'EMA_REJ' || tag.includes('EMA20 REDDİ')) return '📐 EMA20 Reddi 2.2R';
   if (strategy === 'SCOUT_S' || tag.includes('TREND SCOUT')) return '🎯 Trend Scout 15m';
@@ -744,7 +745,7 @@ function notifyTradeClosed(trade) {
 function notifyMainDecision(d) {
   if (!whatsappCfg.enabled || (!whatsappCfg.onClose && !whatsappCfg.onOpen) || d.opened.length + d.closed.length === 0) return;
   const names = (a) => (a.length ? a.map(s => s.replace('USDT', '')).join(', ') : '-');
-  const title = `📡 8+8 ${d.sleeve === 'TREND' ? 'trend' : 'sepet'} kararı: ${d.opened.length} açıldı, ${d.closed.length} kapandı`;
+  const title = `📡 8+8 ${{ TREND: 'trend', YON: 'BTC/ETH yön' }[d.sleeve] || 'sepet'} kararı: ${d.opened.length} açıldı, ${d.closed.length} kapandı`;
   const message = [`Açılan: ${names(d.opened)}`, `Kapanan: ${names(d.closed)}`, `💰 Kasa: $${d.equity.toFixed(2)} · Büyüklük: ${d.gross}x`].join('\n');
   if (whatsappCfg.ntfyTopic) sendNtfyNotification({ title, message, priority: 3, tags: ['bar_chart'] }).catch(() => {});
   if (whatsappCfg.phone && whatsappCfg.apiKey) sendWhatsAppMessage(`${title}\n${message}`).catch(() => {});
@@ -2045,6 +2046,9 @@ function getCachePolicy(relativePath) {
   if (relativePath.includes('limit=1500') || relativePath.includes('limit=1000') || relativePath.includes('limit=500') || relativePath.includes('endTime=')) {
     return { ttlMs: 10 * 60 * 1000, staleMs: 30 * 60 * 1000 }; // endTime'lı geçmiş mumlar 10 dk önbellekte kalır (429 rate-limit engeli!)
   }
+  if (relativePath.includes('globalLongShortAccountRatio')) {
+    return { ttlMs: 4 * 60 * 1000, staleMs: 60 * 60 * 1000 }; // yeniden denemede aynı coinler baştan istenmesin
+  }
   if (relativePath.includes('ticker/24hr')) {
     return { ttlMs: 8000, staleMs: 300000 }; // 8 sn taze, 5 dakika stale toleransı
   }
@@ -2206,6 +2210,7 @@ async function fetchBinanceRaw(relativePath) {
   // Futures işlem/fiyat uçlarını (klines, exchangeInfo, bookTicker, ticker/price) ASLA Spot verisiyle kirletme!
   // Spot-Futures makası (%0.3-%0.8) sahte stop-loss veya yanlış Taker sinyaline yol açar; 1sn sonra Futures tekrar denenir.
   const allowSpotFallback =
+    relativePath.startsWith('/fapi/') && // vadeli istatistik uçlarının (/futures/data) spot karşılığı yok
     !relativePath.includes('/fapi/v1/klines') &&
     !relativePath.includes('/fapi/v1/exchangeInfo') &&
     !relativePath.includes('/fapi/v1/premiumIndex') &&
@@ -5331,6 +5336,7 @@ function serveDashboardHtml() {
           <div class="kv"><span>Toplam büyüklük</span><span class="side-val" id="enGross">–</span></div>
           <div class="kv"><span>Trend bölümü</span><span class="side-val" id="enTrend">–</span></div>
           <div class="side-hint" id="enTrendWhy"></div>
+          <div class="kv"><span>BTC/ETH yönü</span><span class="side-val" id="enDir">–</span></div>
         </div>
 
         <div class="sidebar-section-title">Sıradaki kararlar</div>
@@ -5342,7 +5348,7 @@ function serveDashboardHtml() {
           </div>
           <div class="next-row" id="nextTrendRow">
             <span class="side-icon">📈</span>
-            <div><b>Trend</b><span class="side-label" id="enNextTrend">–</span></div>
+            <div><b>Trend ve BTC/ETH yönü</b><span class="side-label" id="enNextTrend">–</span></div>
             <span class="side-val" id="enInTrend">–</span>
           </div>
         </div>
@@ -5363,11 +5369,12 @@ function serveDashboardHtml() {
         <div class="sidebar-section-title">Kurallar</div>
         <div class="side-card">
           <div class="rule-list">
-            <div class="rule-row"><span class="side-icon">⚖️</span><div><b>Sepet</b> <span class="rule-when">her gün 19:00</span><div class="side-hint">Son 14 günün en güçlü 8 coininde long, en zayıf 8 coininde short. Toplamı kasanın 2 katı.</div></div></div>
+            <div class="rule-row"><span class="side-icon">⚖️</span><div><b>Sepet</b> <span class="rule-when">her gün 19:00</span><div class="side-hint">Son 14 günün en güçlü 8 coininde long, en zayıf 8 coininde short. Çoğunluğun long olduğu coin sırada geriye düşer, kalabalığın uzak durduğu coin öne geçer. Toplamı kasanın 2 katı.</div></div></div>
             <div class="rule-row"><span class="side-icon">🎯</span><div><b>Kâr al</b> <span class="rule-when">30 saniyede bir bakar</span><div class="side-hint">Sepetteki coin ilk alış fiyatına göre %60 kâra ulaşınca satılır, 7 gün yeniden alınmaz. Stop yok.</div></div></div>
-            <div class="rule-row"><span class="side-icon">📈</span><div><b>Trend</b> <span class="rule-when">her gün 03:00</span><div class="side-hint">BTC 100 günlük ortalamasının üstündeyse yükselen büyük coinlerde long, altındaysa nakitte bekler. En çok kasanın 2 katı.</div></div></div>
+            <div class="rule-row"><span class="side-icon">📈</span><div><b>Trend</b> <span class="rule-when">her gün 03:00</span><div class="side-hint">BTC 100 günlük ortalamasının üstündeyse yükselen büyük coinlerde long, altındaysa nakitte bekler. En çok kasanın 1 katı.</div></div></div>
+            <div class="rule-row"><span class="side-icon">🧭</span><div><b>BTC/ETH yönü</b> <span class="rule-when">her gün 03:00</span><div class="side-hint">BTC ve ETH yükselirken long, düşerken short. Son 10-60 günün yönüne bakar. En çok kasanın 1 katı.</div></div></div>
           </div>
-          <div class="rule-warn"><b>Kârlılığı kanıtlanmış değil.</b> Geçmiş testte uzun vadede kazandırdı, ama kasa yolda dörtte birine kadar düştü. 8 Ekim – 24 Aralık 2026 testinde -%12.</div>
+          <div class="rule-warn"><b>Kârlılığı kanıtlanmış değil.</b> Geçmiş testte uzun vadede kazandırdı, ama kasa yolda %72'ye kadar eridi. Kurallar geçmişe bakılarak seçildi; asıl sınav buradaki canlı sonuç.</div>
         </div>
 
         <details id="cloudVaultDetails" class="side-card" style="margin-top:10px;">
@@ -5729,6 +5736,8 @@ function serveDashboardHtml() {
         setEl('enShort', shorts + ' short · ' + en.shortX.toFixed(2) + 'x');
         setEl('enGross', 'kasanın ' + en.grossX.toFixed(2) + ' katı');
         setEl('enTrend', !en.btc ? 'ilk karar bekleniyor' : en.btc.ok ? 'Açık' : 'Nakitte', en.btc && en.btc.ok ? 'var(--green)' : 'var(--text)');
+        const dir = en.positions.filter(function(p) { return p.sleeve === 'BTC/ETH yön'; });
+        setEl('enDir', dir.map(function(p) { return coin(p.symbol) + ' ' + p.side.toLowerCase(); }).join(' · ') || 'pozisyon yok');
         setEl('enTrendWhy', en.btc ? 'BTC ' + whole(en.btc.close) + ', 100 günlük ortalamasının (' + whole(en.btc.sma) + ') ' + (en.btc.ok ? 'üstünde.' : 'altında.') : '');
 
         const dayOf = function(ms) { return new Date(ms).toLocaleDateString('tr-TR', { timeZone: 'Europe/Istanbul', day: 'numeric', month: 'long' }); };
@@ -6248,16 +6257,17 @@ const server = http.createServer(async (req, res) => {
 
   if (pathname === '/api/test-fetch') {
     const mirrorTests = [];
-    for (const m of BINANCE_FAPI_MIRRORS) {
+    const futuresTests = [['fapi', '/fapi/v1/ping'], ['oran', '/futures/data/globalLongShortAccountRatio?symbol=BTCUSDT&period=5m&limit=1']];
+    for (const [type, probe] of futuresTests) for (const m of BINANCE_FAPI_MIRRORS) {
       const t0 = Date.now();
       try {
         const c = new AbortController();
         const tid = setTimeout(() => c.abort(), 4000);
-        const res = await fetch(`${m}/fapi/v1/ping`, { signal: c.signal });
+        const res = await fetch(m + probe, { signal: c.signal });
         clearTimeout(tid);
-        mirrorTests.push({ type: 'fapi', mirror: m, status: res.status, ok: res.ok, ms: Date.now() - t0 });
+        mirrorTests.push({ type, mirror: m, status: res.status, ok: res.ok, ms: Date.now() - t0 });
       } catch (e) {
-        mirrorTests.push({ type: 'fapi', mirror: m, error: e.name === 'AbortError' ? 'TIMEOUT' : e.message, ms: Date.now() - t0 });
+        mirrorTests.push({ type, mirror: m, error: e.name === 'AbortError' ? 'TIMEOUT' : e.message, ms: Date.now() - t0 });
       }
     }
     for (const m of BINANCE_SPOT_MIRRORS) {
@@ -6686,7 +6696,7 @@ const server = http.createServer(async (req, res) => {
   keepRestoring();
   server.listen(PORT, () => {
     addLog(`🌐 Web Sunucusu hazır: http://localhost:${PORT}`);
-    addLog(`🚀 Moonshot 7/24 Bulut Test Laboratuvarı Başlatıldı! (Bakiye: $${balance.toFixed(2)} | 8 long + 8 short + trend)`);
+    addLog(`🚀 Moonshot 7/24 Bulut Test Laboratuvarı Başlatıldı! (Bakiye: $${balance.toFixed(2)} | 8 long + 8 short + trend + BTC/ETH yönü)`);
     updateRadar();
     setInterval(updateRadar, CONFIG.radarIntervalMs);
     const tickMain = () => cloudVaultState.restorePending ? null : mainEngine.tick().catch(e => addLog(`8+8 motoru hatası: ${e.message}`, 'WARN'));
