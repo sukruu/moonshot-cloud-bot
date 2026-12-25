@@ -9,16 +9,20 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const freePort = () => new Promise((r) => { const s = net.createServer().listen(0, () => { const { port } = s.address(); s.close(() => r(port)); }); });
 
 const OFFLINE = "global.fetch = async () => { throw new Error('test: ağ kapalı'); };";
-// Sahte Binance + sahte GitHub Gist (gist.json). gist_kapali dosyası varken Gist 503 döner. Bekleme süreleri 50 kat kısalır.
+// Sahte Binance + sahte GitHub Gist (gist.json). gist_kapali dosyası varken Gist 503 döner, gist_yavas varken yazma bekler,
+// gist_hata varken yazma 502 alır. Yazma tek hamledir: test yarım dosya okumaz. Bekleme süreleri 50 (HIZ verilirse o) kat kısalır.
 const ONLINE = `
 const fs = require('fs'), { market } = require('./fake_market');
-for (const k of ['setTimeout', 'setInterval']) { const real = global[k]; global[k] = (f, ms, ...a) => real(f, ms >= 250 ? ms / 50 : ms, ...a); }
+for (const k of ['setTimeout', 'setInterval']) { const real = global[k]; global[k] = (f, ms, ...a) => real(f, ms >= 250 ? ms / (Number(process.env.HIZ) || 50) : ms, ...a); }
 const binance = market({ btcUp: false }).fetch(() => Date.now());
 const json = (x, status = 200) => new Response(JSON.stringify(x), { status });
 global.fetch = async (url, o = {}) => {
   if (url.includes('api.github.com')) {
     if (fs.existsSync('gist_kapali')) return json({}, 503);
-    if (o.method === 'PATCH') { fs.writeFileSync('gist.json', JSON.parse(o.body).files['moonshot_state.json'].content); return json({}); }
+    if (o.method === 'PATCH') {
+      if (fs.existsSync('gist_hata')) return json({}, 502);
+      while (fs.existsSync('gist_yavas')) await new Promise((r) => setTimeout(r, 20));
+      fs.writeFileSync('gist.yeni', JSON.parse(o.body).files['moonshot_state.json'].content); fs.renameSync('gist.yeni', 'gist.json'); return json({}); }
     return json({ files: { 'moonshot_state.json': { content: fs.readFileSync('gist.json', 'utf8') } } });
   }
   if (url.includes('ntfy')) { fs.appendFileSync('bildirim.txt', String(o.body).replace(/\\n/g, ' ') + '\\n'); return json({}); }
@@ -35,17 +39,19 @@ async function runServer(t, { files = {}, gist = null, gistDown = false, env = {
   }
   fs.copyFileSync(path.join(__dirname, 'fake_market.js'), path.join(dir, 'fake_market.js'));
   fs.writeFileSync(path.join(dir, 'ag.js'), gist ? ONLINE : OFFLINE);
-  for (const [f, x] of Object.entries(files)) fs.writeFileSync(path.join(dir, f), JSON.stringify(x));
+  for (const [f, x] of Object.entries(files)) fs.writeFileSync(path.join(dir, f), typeof x === 'string' ? x : JSON.stringify(x));
   const gistFile = path.join(dir, 'gist.json'), downFile = path.join(dir, 'gist_kapali');
   if (gist) fs.writeFileSync(gistFile, JSON.stringify(gist));
   const clean = { ...process.env };
   for (const k of Object.keys(clean)) if (/^(GITHUB_TOKEN|GIST_|BACKUP_GIST|ADMIN_PASSWORD|NTFY_|WHATSAPP_|RENDER)/.test(k)) delete clean[k];
   const cloud = gist ? { GITHUB_TOKEN: 'sahte', BACKUP_GIST_ID: 'sahte' } : {};
   const s = {
-    url: `http://localhost:${port}`,
+    url: `http://localhost:${port}`, dir,
     gist: () => JSON.parse(fs.readFileSync(gistFile, 'utf8')),
     sent: () => fs.readFileSync(path.join(dir, 'bildirim.txt'), 'utf8').trim().split('\n'),
     setGistDown: (v) => (v ? fs.writeFileSync(downFile, '') : fs.rmSync(downFile, { force: true })),
+    /** Sahte Gist'i yavaşlatır ('gist_yavas') ya da yazmayı bozar ('gist_hata') */
+    flag: (name, v) => (v ? fs.writeFileSync(path.join(dir, name), '') : fs.rmSync(path.join(dir, name), { force: true })),
     status: async () => (await fetch(`${s.url}/api/status`)).json(),
     post: (p, body, password) => fetch(s.url + p, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(password ? { 'X-Admin-Password': encodeURIComponent(password) } : {}) }, body: JSON.stringify(body || {}) }),
     /** Şart sağlanana kadar durumu okur */

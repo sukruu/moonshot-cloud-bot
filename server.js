@@ -439,10 +439,10 @@ function loadSettings() {
   } catch (e) {}
 }
 
-// 🔔 MOBİL BİLDİRİM MOTORU (ntfy Push + CallMeBot WhatsApp — Render Env + Kalıcı Varsayılan)
-const DEFAULT_NTFY_TOPIC = 'marscoin-uxzm2vyd';
+// 🔔 MOBİL BİLDİRİM MOTORU (ntfy Push + CallMeBot WhatsApp — Render Env)
+// Kanal adını bilen herkes bildirimleri okuyabilir: depo herkese açık olduğu için ad yalnızca Render'daki NTFY_TOPIC'te durur
 let whatsappCfg = {
-  ntfyTopic: DEFAULT_NTFY_TOPIC,
+  ntfyTopic: '',
   ntfyServer: 'https://ntfy.sh',
   phone: '',
   apiKey: '',
@@ -561,7 +561,6 @@ function saveWhatsAppConfig(patch = {}) {
 
 function getWhatsAppPublicState() {
   const ntfyFromEnv = Boolean(normalizeNtfyTopic(process.env.NTFY_TOPIC || ''));
-  const ntfyPermanent = Boolean(ntfyFromEnv || (DEFAULT_NTFY_TOPIC && whatsappCfg.ntfyTopic === DEFAULT_NTFY_TOPIC));
   const waFromEnv = Boolean(normalizeWhatsAppPhone(process.env.WHATSAPP_PHONE || '') && String(process.env.WHATSAPP_APIKEY || '').trim());
   const ntfyConfigured = Boolean(whatsappCfg.ntfyTopic);
   const waConfigured = Boolean(whatsappCfg.phone && whatsappCfg.apiKey);
@@ -574,8 +573,8 @@ function getWhatsAppPublicState() {
     onOpen: Boolean(whatsappCfg.onOpen),
     ntfyTopicMasked: maskNtfyTopic(whatsappCfg.ntfyTopic),
     phoneMasked: maskWhatsAppPhone(whatsappCfg.phone),
-    fromEnv: ntfyPermanent || waFromEnv,
-    ntfyFromEnv: ntfyPermanent,
+    fromEnv: ntfyFromEnv || waFromEnv,
+    ntfyFromEnv,
     waFromEnv,
     sentCount: whatsappStats.sentCount,
     lastSentAt: whatsappStats.lastSentAt,
@@ -793,14 +792,24 @@ function notifyTradeOpened(pos) {
   }
 }
 
+/** Kayıt dosyasını okur. Yoksa null; yarım kalmış ya da bozuksa adının sonuna .bozuk ekleyip saklar, null döner. */
+function readSaved(file) {
+  if (!fs.existsSync(file)) return null;
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (err) {
+    addLog(`${path.basename(file)} okunamadı, ${path.basename(file)}.bozuk adıyla saklandı: ${err.message}`, 'WARN');
+    try { fs.renameSync(file, file + '.bozuk'); } catch (e) {}
+    return null;
+  }
+}
+
 // Depolamayı Başlat & Bakiye Eşitle ($100)
 function initStorage() {
   loadSettings();
   loadWhatsAppConfig();
   try {
     let savedStateBalanceLoaded = false;
-    if (fs.existsSync(STATE_FILE)) {
-      const saved = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    const saved = readSaved(STATE_FILE);
+    if (saved) {
       if (saved.balance !== undefined && !isNaN(saved.balance)) {
         balance = saved.balance;
         savedStateBalanceLoaded = true;
@@ -818,10 +827,9 @@ function initStorage() {
     }
 
 
-
-    if (fs.existsSync(HISTORY_FILE)) {
-      history = JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf8'));
-      if (!Array.isArray(history)) history = [];
+    const savedHistory = readSaved(HISTORY_FILE);
+    if (savedHistory) {
+      history = Array.isArray(savedHistory) ? savedHistory : [];
       // 500 işlem sınırına ulaşmadıysa ve arşiv boşsa bakiyeyi geçmişten kesin eşitle; 500+ veya arşivli durumda saved.balance'ı koru!
       const hasArchive = dailyArchive && Object.keys(dailyArchive).length > 0;
       if (history.length > 0 && ((!hasArchive && history.length < 500) || !savedStateBalanceLoaded)) {
@@ -837,11 +845,11 @@ function initStorage() {
     rebuildCoinLossHistory();
     try { runCourtSession(); } catch (e) {}
     rewriteCsvFile();
-    loadRetired();
-    mainEngine.init();
   } catch (err) {
     addLog(`Dosya okuma: ${err.message}`, 'WARN');
   }
+  loadRetired();
+  mainEngine.init();
   rememberUserRisk();
 }
 
@@ -1048,6 +1056,7 @@ async function pushToCloudVault(forceEmpty = false) {
   cloudVaultState.pending = false;
   cloudVaultState.pendingForceEmpty = false;
   try {
+    cloudVaultState.dirty = false; // yedek yoldayken gelen değişiklik yeniden işaretler
     const payload = buildCloudBackupPayload();
     const resp = await fetchWithTimeout(`https://api.github.com/gists/${encodeURIComponent(cfg.gistId)}`, {
       method: 'PATCH',
@@ -1066,9 +1075,9 @@ async function pushToCloudVault(forceEmpty = false) {
     cloudVaultState.lastPushAt = Date.now();
     cloudVaultState.lastError = null;
     cloudVaultState.pushCount++;
-    cloudVaultState.dirty = false;
     return { ok: true, savedAt: payload.savedAt, balance: payload.balance, trades: payload.history.length, positions: payload.activePositions.length };
   } catch (err) {
+    cloudVaultState.dirty = true; // 10 dakikalık tur yeniden dener
     cloudVaultState.lastError = err && err.message ? err.message : String(err);
     return { ok: false, error: cloudVaultState.lastError };
   } finally {
@@ -1129,6 +1138,7 @@ async function restoreFromCloudVault() {
     }
     const body = JSON.parse(rawContent);
     if (!body || !Array.isArray(body.history)) throw new Error('Geçersiz bulut yedek formatı');
+    if (body.mainEngine && !mainEngine.isValidState(body.mainEngine)) throw new Error('Yedekteki motor kaydı bozuk'); // sıfırdan başlayıp yedeğin üstüne yazmaktansa bekler
     if (!cloudVaultState.restorePending) return { ok: false, skipped: true, reason: 'superseded' }; // beklerken kullanıcı kasayı sıfırladı ya da yedek yükledi
     const isV12Payload = body.version === 'V12.0';
     if (!settingsCustomized && isV12Payload && body.userRisk && typeof body.userRisk === 'object') {
@@ -2353,74 +2363,6 @@ async function updateRadar() {
   } finally {
     isRadarRunning = false;
   }
-}
-
-async function scanRadarBoard(tf) {
-  await refreshExchangeInfoFilter();
-  const tickers = await fetchBinance('/fapi/v1/ticker/24hr');
-  if (!Array.isArray(tickers)) return [];
-  const tickerMap = {};
-  const validItems = [];
-  for (const t of tickers) {
-    if (!isTradableCryptoSymbol(t.symbol)) continue;
-    const lastP = parseFloat(t.lastPrice) || 0;
-    const vol24 = parseFloat(t.quoteVolume) || 0;
-    if (lastP < 0.008 || vol24 < 5e6) continue;
-    const chg24h = parseFloat(t.priceChangePercent) || 0;
-    const vol24hM = vol24 / 1e6;
-    tickerMap[t.symbol] = { chg24h, vol24hM };
-    validItems.push({ symbol: t.symbol, chg24h, vol24hM });
-  }
-  const byMom = [...validItems].filter(x => x.vol24hM >= 10).sort((a, b) => Math.abs(b.chg24h) - Math.abs(a.chg24h)).slice(0, 45);
-  const byVol = [...validItems].sort((a, b) => b.vol24hM - a.vol24hM).slice(0, 45);
-  const picked = [];
-  const seenP = new Set();
-  for (const x of [...byMom, ...byVol]) {
-    if (!seenP.has(x.symbol)) { seenP.add(x.symbol); picked.push(x.symbol); }
-    if (picked.length >= 80) break;
-  }
-  const out = [];
-  for (let i = 0; i < picked.length; i += 10) {
-    const chunk = picked.slice(i, i + 10);
-    const part = await Promise.all(chunk.map(async sym => {
-      const klines = await fetchBinance(`/fapi/v1/klines?symbol=${sym}&interval=${tf}&limit=2`);
-      if (!klines || !klines.length) return null;
-      const k = klines[klines.length - 1];
-      const openP = parseFloat(k[1]) || 0;
-      const highP = parseFloat(k[2]) || 0;
-      const lowP = parseFloat(k[3]) || 0;
-      const closeP = parseFloat(k[4]) || 0;
-      const vol = parseFloat(k[7]) || 0;
-      const takerBuy = parseFloat(k[10]) || 0;
-      const chg = openP > 0 ? ((closeP - openP) / openP) * 100 : 0;
-      const taker = vol > 0 ? (takerBuy / vol) * 100 : 50;
-      const info = tickerMap[sym] || {};
-      const rCached = radarMap[sym] || {};
-      const pump = tf === '1d' ? 15 : (tf === '4h' ? 8 : 5);
-      let signal = '⚖️ NÖTR';
-      if (chg >= pump) signal = '🚀 SÜPER ROKET';
-      else if (chg >= pump / 2.5) signal = '🟢 GÜÇLÜ BOĞA';
-      else if (chg <= -pump) signal = '🩸 ŞELALE';
-      else if (chg <= -pump / 2.5) signal = '🔴 GÜÇLÜ AYI';
-      return {
-        symbol: sym,
-        lastPrice: closeP,
-        open15m: openP,
-        high15m: highP,
-        low15m: lowP,
-        chg15m: chg,
-        chg3h: Number.isFinite(Number(rCached.chg3h)) ? Number(rCached.chg3h) : 0,
-        vol15m: vol,
-        vol24hM: info.vol24hM || 0,
-        chg24h: info.chg24h || 0,
-        taker15m: taker,
-        takerBuyRatio: taker,
-        signal
-      };
-    }));
-    part.forEach(row => { if (row) out.push(row); });
-  }
-  return out;
 }
 
 // ============================================================================
@@ -5337,6 +5279,7 @@ function serveDashboardHtml() {
           <div class="kv"><span>Trend bölümü</span><span class="side-val" id="enTrend">–</span></div>
           <div class="side-hint" id="enTrendWhy"></div>
           <div class="kv"><span>BTC/ETH yönü</span><span class="side-val" id="enDir">–</span></div>
+          <div class="side-hint" id="enDirWhy"></div>
         </div>
 
         <div class="sidebar-section-title">Sıradaki kararlar</div>
@@ -5372,7 +5315,7 @@ function serveDashboardHtml() {
             <div class="rule-row"><span class="side-icon">⚖️</span><div><b>Sepet</b> <span class="rule-when">her gün 19:00</span><div class="side-hint">Son 14 günün en güçlü 8 coininde long, en zayıf 8 coininde short. Çoğunluğun long olduğu coin sırada geriye düşer, kalabalığın uzak durduğu coin öne geçer. Her coine eşit pay. Toplamı kasanın 2 katı.</div></div></div>
             <div class="rule-row"><span class="side-icon">🎯</span><div><b>Kâr al</b> <span class="rule-when">30 saniyede bir bakar</span><div class="side-hint">Sepetteki coin ilk alış fiyatına göre %60 kâra ulaşınca satılır, 7 gün yeniden alınmaz. Stop yok.</div></div></div>
             <div class="rule-row"><span class="side-icon">📈</span><div><b>Trend</b> <span class="rule-when">her gün 03:00</span><div class="side-hint">BTC 100 günlük ortalamasının üstündeyse yükselen büyük coinlerde long, altındaysa nakitte bekler. En çok kasanın 1 katı.</div></div></div>
-            <div class="rule-row"><span class="side-icon">🧭</span><div><b>BTC/ETH yönü</b> <span class="rule-when">her gün 03:00</span><div class="side-hint">BTC ve ETH yükselirken long, düşerken short. Son 10-60 günün yönüne bakar. En çok kasanın 1 katı.</div></div></div>
+            <div class="rule-row"><span class="side-icon">🧭</span><div><b>BTC/ETH yönü</b> <span class="rule-when">her gün 03:00</span><div class="side-hint">BTC ve ETH yükselirken long, düşerken short. Son 10-60 günün yönüne bakar. En çok kasanın 1 katı. Tutar Binance'in en küçük emrinin altında kalırsa açılmaz.</div></div></div>
           </div>
           <div class="rule-warn"><b>Kârlılığı kanıtlanmış değil.</b> Geçmiş testte uzun vadede kazandırdı, ama kasa yolda %76'ya kadar eridi. Kurallar geçmişe bakılarak seçildi; asıl sınav buradaki canlı sonuç.</div>
         </div>
@@ -5684,12 +5627,28 @@ function serveDashboardHtml() {
     const initialMode = localStorage.getItem('moon_view_mode') || 'cards';
     setViewMode(initialMode);
 
+    // Sunucuya art arda 3 kez ulaşılamazsa ekrandaki verinin eski olduğu yazılır
+    let failCount = 0, lastDataAt = Date.now();
+    function connectionLost() {
+      if (++failCount < 3) return;
+      const live = document.getElementById('liveStatus'), err = document.getElementById('enError');
+      live.innerText = 'Bağlantı yok';
+      live.className = 'status-pill red';
+      err.innerText = 'Sunucuya ulaşılamıyor. Ekrandaki bilgiler saat ' + new Date(lastDataAt).toLocaleTimeString('tr-TR', { timeZone: 'Europe/Istanbul' }) + ' itibarıyla.';
+      err.style.display = 'block';
+    }
+
     async function updateDashboard() {
       if (window.isResetting) return;
+      let data;
       try {
-        const res = await fetch('/api/status');
-        if (!res.ok) return;
-        const data = await res.json();
+        const res = await fetch('/api/status', { signal: AbortSignal.timeout(10000) });
+        if (!res.ok) return connectionLost();
+        data = await res.json();
+      } catch (e) { return connectionLost(); }
+      failCount = 0;
+      lastDataAt = Date.now();
+      try {
 
         // 🛡️ Sıfırlama Koruması: Sunucu sıfırlandıysa tarayıcı hafızasını temizle
         const serverResetEpoch = data.resetEpoch || 0;
@@ -5723,7 +5682,7 @@ function serveDashboardHtml() {
         setEl('posCount', en.positions.length ? en.positions.length + ' pozisyon' : 'pozisyon yok');
         setEl('stTodayPnl', money(todayPnl), tone(todayPnl));
         setEl('stTodaySub', st.todayTrades ? st.todayTrades + ' işlem, ' + st.todayWins + ' kârlı' : 'işlem kapanmadı');
-        const problem = waiting ? 'Bulut yedeği okunamadı, motor bekliyor. Yeniden deneniyor; kasa ve geçmiş yedek gelince görünecek.' : en.lastError;
+        const problem = waiting ? 'Bulut yedeği okunamadı, motor bekliyor. Yeniden deneniyor; kasa ve geçmiş yedek gelince görünecek.' + (data.cloudVault.lastError ? ' (' + data.cloudVault.lastError + ')' : '') : en.lastError;
         setEl('enError', problem || '');
         document.getElementById('enError').style.display = problem ? 'block' : 'none';
         const live = document.getElementById('liveStatus'), on = !en.stopped;
@@ -5738,6 +5697,8 @@ function serveDashboardHtml() {
         setEl('enTrend', !en.btc ? 'ilk karar bekleniyor' : en.btc.ok ? 'Açık' : 'Nakitte', en.btc && en.btc.ok ? 'var(--green)' : 'var(--text)');
         const dir = en.positions.filter(function(p) { return p.sleeve === 'BTC/ETH yön'; });
         setEl('enDir', dir.map(function(p) { return coin(p.symbol) + ' ' + p.side.toLowerCase(); }).join(' · ') || 'pozisyon yok');
+        const small = en.tooSmall.filter(function(x) { return x.sleeve === 'YON' && !dir.some(function(p) { return p.symbol === x.symbol; }); });
+        setEl('enDirWhy', small.length ? small.map(function(x) { return coin(x.symbol) + ' açılmadı: tutar $' + x.usd.toFixed(2) + ', Binance en az $' + x.min + ' istiyor.'; }).join(' ') : '');
         setEl('enTrendWhy', en.btc ? 'BTC ' + whole(en.btc.close) + ', 100 günlük ortalamasının (' + whole(en.btc.sma) + ') ' + (en.btc.ok ? 'üstünde.' : 'altında.') : '');
 
         const dayOf = function(ms) { return new Date(ms).toLocaleDateString('tr-TR', { timeZone: 'Europe/Istanbul', day: 'numeric', month: 'long' }); };
@@ -6184,13 +6145,16 @@ function renderLogs(rows) {
 
 function parseJsonBody(req) {
   return new Promise((resolve, reject) => {
-    let body = '';
+    const chunks = []; // harf iki parçaya bölünebilir: metne en sonda çevrilir
+    let size = 0;
     req.on('data', chunk => {
-      body += chunk.toString();
-      if (body.length > 5 * 1024 * 1024) req.destroy();
+      chunks.push(chunk);
+      size += chunk.length;
+      if (size > 5 * 1024 * 1024) req.destroy();
     });
     req.on('end', () => {
       try {
+        const body = Buffer.concat(chunks).toString('utf8');
         resolve(body ? JSON.parse(body) : {});
       } catch (e) {
         reject(e);
@@ -6354,18 +6318,6 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (pathname === '/api/radar') {
-    const tf = parsedUrl.searchParams.get('tf') || '15m';
-    const items = (tf === '15m' && radarList.length > 0) ? radarList : await scanRadarBoard(tf);
-    const tagged = items.map(x => ({
-      ...x,
-      bot: tf === '15m' && (radarLeaderLong.has(x.symbol) || radarLeaderShort.has(x.symbol))
-    }));
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ tf, count: tagged.length, items: tagged }));
-    return;
-  }
-
   if (pathname === '/api/status') {
     const dailySummaryNow = buildDailySummary(history);
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -6426,7 +6378,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/import-backup' && req.method === 'POST') {
     try {
       const body = await parseJsonBody(req);
-      const problem = body && Array.isArray(body.history) ? badHistoryRecord(body.history) : "Geçersiz yedek formatı";
+      const problem = body && Array.isArray(body.history) ? badHistoryRecord(body.history) || (body.mainEngine && !mainEngine.isValidState(body.mainEngine) ? 'Yedekteki motor kaydı bozuk' : null) : "Geçersiz yedek formatı";
       if (!problem) {
         cloudVaultState.restorePending = false; // yüklenen dosya, okunamayan bulut yedeğinin yerine geçer
         history = body.history;

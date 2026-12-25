@@ -11,6 +11,7 @@
  *   Şub 2021 – Haz 2024: $15994, -%48 (önceki $6105, -%55) · Tem 2024 – 25 Ara 2026: $18180, -%73 (önceki $7892, -%69)
  *   Ocak 2024'te başlasa -%76 · 25 Kasım – 25 Aralık 2026: -%39 (önceki -%25)
  *   Masraf 2 katı olsa: $6152 ve $8331
+ * Yukarıdaki sonuçlarda en küçük emir kuralı yok. Kasa $131 iken kuralla: son 5 ay $423 yerine $420, son 12 ay $1530 yerine $1492.
  * Düşüşler 4 saatte bir ölçüldü, gerçekte biraz daha derin olabilir.
  * Eşit pay yaklaşık 35, kalabalık puanı 11, %60 kuralı yaklaşık 80 sürüm denenerek seçildi: kârlılığı KANITLANMIŞ DEĞİLDİR.
  * Canlı sonuca bakıp sık sık değiştirme.
@@ -81,7 +82,7 @@ function createMainEngine({ host, ...deps }) {
       started: a.started, equity: a.started ? a.equity : host.getBalance(), openPnl: a.positions.reduce((t, p) => t + p.net, 0),
       grossX: s.stats.grossX, longX: s.stats.longX, shortX: s.stats.shortX, btc: s.btc, stopped: a.liquidated || empty,
       nextTrendAt: s.nextTrendAt, nextBasketAt: s.nextBasketAt, nextTrendStr: s.nextTrendStr, nextBasketStr: s.nextBasketStr, lastError: empty ? 'Kasa boş: motor başlamıyor. Devam etmek için Sıfırla düğmesini kullan.' : s.lastError,
-      startedStr: s.startedStr, costUsd: s.stats.totalCostUsd, fundingUsd: s.stats.totalFundingUsd,
+      tooSmall: s.tooSmall, startedStr: s.startedStr, costUsd: s.stats.totalCostUsd, fundingUsd: s.stats.totalFundingUsd,
       positions: a.positions.map((p) => ({
         symbol: p.symbol, side: sideOf(p), sleeve: SLEEVES[p.sleeve].label, signalPct: p.signalPct, signalDays: SLEEVES[p.sleeve].days,
         entryPrice: p.entryPrice, currentPrice: p.currentPrice, targetPrice: p.targetPrice, notional: Math.abs(p.qty) * p.currentPrice,
@@ -94,6 +95,7 @@ function createMainEngine({ host, ...deps }) {
     init: () => adopt(lab.init()),
     importState: (s) => adopt(lab.importState(s)),
     exportState: lab.exportState,
+    isValidState: lab.isValidState,
     reset: (balance) => lab.start(balance),
     tick, getStatus
   };

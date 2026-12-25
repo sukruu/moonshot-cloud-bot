@@ -11,4 +11,5 @@ daily_trend_state.json
 leveraged_combo_state.json
 main_engine_state.json
 neutral_basket_state.json
+*.bozuk
 arsiv/

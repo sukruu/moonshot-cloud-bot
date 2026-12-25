@@ -19,6 +19,7 @@
  *  "2x" = toplam pozisyon hedefi en fazla kasanın 2 katı (borsadaki teminat ayarı değil). Trend %25 bandıyla
  *    ayarlandığı için fiyat oynadıkça 2.1–2.3x görülebilir.
  *  Masraf (tek yön): trend %0.10, sepet %0.07 + gerçekleşen funding kayıtları.
+ *  En küçük emir: Binance'in kabul etmeyeceği kadar küçük açılış ve ekleme yapılmaz (çoğu coinde $5, ETH $20, BTC $50).
  *
  * Kurallar DONDURULMUŞTUR; sonuca bakıp değiştirme. Geçmiş test (2021 – Kas 2026, kapanan coinler dahil):
  * yıllık +%79, en büyük düşüş -%51, Sharpe 1.52 (%95 aralık 0.61..2.30), 72 ayın 32'si eksi.
@@ -60,7 +61,9 @@ const CFG = Object.freeze({
   cooldownDays: 7,         // Kâr alınan coine bu kadar gün girilmez
   majors: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT'],
   liquidationBuffer: 0.05, // Kasa, toplam pozisyonun %5'ine inerse borsa pozisyonları kapatırdı
-  maxAttempts: 6
+  maxAttempts: 6,
+  maxMissing: 0.1,         // uzun kesintide bile verisi eksik coinlerin oranı bunu aşarsa liste kurulmaz
+  stalePriceMs: 5 * 60000  // fiyat bundan uzun süre gelmezse uyarı çıkar
 });
 
 const SYMBOL = /^[\p{L}\p{N}_-]{2,30}$/u; // coin adı; bazıları Latin harfli değil
@@ -161,10 +164,12 @@ function createLeveragedComboLab(deps) {
 
   let state = freshState(cfg.initialBalance);
   let busy = false;
+  const pricedAt = new Map(); // coin -> fiyatının son geldiği an
+  let watchSince = clock(); // kaydın yüklendiği an: daha eskisi için uyarı verilmez
   let epoch = 0; // durum her değiştirildiğinde (sıfırlama, yedek yükleme) artar; süren karar eskisini yenisine yazamaz
 
   function freshState(startBalance) {
-    const sleeve = () => ({ key: null, attempts: 0, nextAttemptAt: 0, error: null, cash: 0 });
+    const sleeve = () => ({ key: null, attemptKey: null, attempts: 0, nextAttemptAt: 0, error: null, tooSmall: [], cash: 0 });
     return {
       version: 'LC_V1',
       startedAt: clock(),
@@ -218,22 +223,29 @@ function createLeveragedComboLab(deps) {
   /** Kayıtta olmayan alanlar (sonradan eklenen bölümler dahil) boş hâliyle tamamlanır */
   function restore(s) {
     const fresh = freshState(cfg.initialBalance);
+    watchSince = clock();
     return { ...fresh, ...s, sleeves: { ...fresh.sleeves, ...s.sleeves } };
   }
 
   function init() {
+    if (!fs.existsSync(STATE_FILE)) return false;
     try {
       const s = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-      if (!isValidState(s)) return false;
+      if (!isValidState(s)) throw new Error('alanları eksik ya da bozuk');
       state = restore(s);
       return true;
-    } catch (e) { return false; }
+    } catch (e) {
+      log(`${path.basename(STATE_FILE)} okunamadı, .bozuk adıyla saklandı: ${e.message}`, 'WARN');
+      try { fs.renameSync(STATE_FILE, STATE_FILE + '.bozuk'); } catch (x) {}
+      return false;
+    }
   }
 
   /** Motoru verilen kasayla baştan başlatır; açık pozisyon ve kayıtları siler */
   function start(balance) {
     epoch++;
     state = freshState(num(balance));
+    watchSince = clock();
     persist();
   }
 
@@ -302,6 +314,7 @@ function createLeveragedComboLab(deps) {
     const peak = () => { p.peakNotional = Math.max(p.peakNotional || 0, Math.abs(p.qty) * p.entryPrice); }; // ROI için: pozisyonun en büyük hâli
     peak();
     p.currentPrice = price;
+    pricedAt.set(sym, now);
     const dq = targetNotional / price - p.qty;
     const cost = charge(p, dq * price);
     if (dq * Math.sign(targetNotional) > 0) p.entryPrice = (p.entryPrice * p.qty + price * dq) / (p.qty + dq);
@@ -316,6 +329,7 @@ function createLeveragedComboLab(deps) {
     for (const p of state.positions) {
       if (!prices.has(p.symbol)) continue;
       p.currentPrice = prices.get(p.symbol);
+      pricedAt.set(p.symbol, clock());
       const move = Math.sign(p.qty) * (p.currentPrice / p.entryPrice - 1) * 100;
       p.mfe = Math.max(p.mfe || 0, move); p.mae = Math.max(p.mae || 0, -move);
     }
@@ -352,6 +366,9 @@ function createLeveragedComboLab(deps) {
     if (typeof onTakeProfit === 'function') done.forEach(onTakeProfit);
   }
 
+  /** Fiyatı uzun süredir gelmeyen açık pozisyonlar: [{ symbol, since }] */
+  const stalePrices = (now) => [...new Set(state.positions.map((p) => p.symbol))].map((symbol) => ({ symbol, since: Math.max(watchSince, pricedAt.get(symbol) || 0) })).filter((x) => now - x.since > cfg.stalePriceMs);
+
   // ---- Veri ----
   async function fetchMany(syms, load) {
     const got = new Map(), missing = [];
@@ -374,14 +391,16 @@ function createLeveragedComboLab(deps) {
     return Array.isArray(rows) ? toBars(rows) : null;
   };
 
+  /** İşlem gören coinler -> en küçük emir tutarı ($). Azaltan emirlerde Binance bu sınırı uygulamaz. */
   async function fetchTradable() {
     const info = await fetchBinance('/fapi/v1/exchangeInfo');
     if (!info || !Array.isArray(info.symbols) || info.symbols.length < 20) return null;
-    const set = new Set(info.symbols
+    const minOrder = (s) => num(((s.filters || []).find((f) => f.filterType === 'MIN_NOTIONAL') || {}).notional);
+    const map = new Map(info.symbols
       .filter((s) => s && s.status === 'TRADING' && s.contractType === 'PERPETUAL' && s.underlyingType === 'COIN'
         && /^[A-Z0-9]{2,16}USDT$/.test(s.symbol) && !(isExcludedSymbol && isExcludedSymbol(s.symbol)))
-      .map((s) => s.symbol));
-    return set.has('BTCUSDT') ? set : null;
+      .map((s) => [s.symbol, minOrder(s)]));
+    return map.has('BTCUSDT') ? map : null;
   }
 
   /** İşlem gören coinler, hacme göre sıralı. Yedek/kısa liste gelirse null (yanlış seçim yapmaktansa bekle). */
@@ -434,6 +453,7 @@ function createLeveragedComboLab(deps) {
   /** İki parçanın ortak yolu: veri tamamsa hedefleri uygular, eksikse hiçbir pozisyona dokunmaz. */
   async function decide(sleeve, key, plan) {
     const sl = state.sleeves[sleeve], mineEpoch = epoch;
+    if (sl.attemptKey !== key) { sl.attemptKey = key; sl.attempts = 0; } // önceki günün denemeleri bugünkü kararı gevşetmez
     const replaced = () => epoch !== mineEpoch; // karar sürerken kasa sıfırlandı ya da yedek yüklendi: kararı bırak
     const fail = (msg) => {
       if (replaced()) return;
@@ -465,12 +485,13 @@ function createLeveragedComboLab(deps) {
   }
 
   function apply(sleeve, key, targets, p, tradable, prices, now) {
-    const eq = state.equity, opened = [], closed = [], resized = [];
+    const eq = state.equity, opened = [], closed = [], resized = [], tooSmall = [];
     let cost = 0;
     const want = new Map(targets.filter((t) => tradable.has(t.sym) && prices.has(t.sym)).map((t) => [t.sym, t]));
     for (const x of state.positions.filter((y) => y.sleeve === sleeve)) {
       const t = want.get(x.symbol);
       if (t && t.side === Math.sign(x.qty)) continue;
+      if (tradable.has(x.symbol) && !prices.has(x.symbol)) continue; // fiyatı gelmeyen coin eski fiyattan kapatılmaz
       if (!t && p.keep && p.keep.has(x.symbol) && tradable.has(x.symbol)) continue; // verisi gelmeyen trend coini olduğu gibi kalsın
       cost += closePosition(x, !tradable.has(x.symbol) ? 'İşleme kapandı' : t ? 'Yön değişti' : p.why(x.symbol), now).cost;
       closed.push(x.symbol);
@@ -480,13 +501,19 @@ function createLeveragedComboLab(deps) {
       const w = t.w * cfg.sizes[sleeve], cur = x ? Math.abs(x.qty * price) / eq : 0;
       const meta = { targetPct: round(w * 100, 2), signalPct: round(t.signalPct, 1) };
       if (x && Math.abs(w - cur) <= p.band * w) { Object.assign(x, meta); continue; }
+      const add = (w - cur) * eq, min = tradable.get(t.sym);
+      if (add > 0 && add < min) { // Binance bu kadar küçük alımı kabul etmez
+        if (x) Object.assign(x, meta);
+        else tooSmall.push({ symbol: t.sym, usd: round(add, 2), min });
+        continue;
+      }
       cost += setPosition(sleeve, t.sym, t.side * w * eq, price, meta, now);
       (x ? resized : opened).push(t.sym);
     }
     markEquity();
     if (p.commit) p.commit();
     if (!state.btcStartPrice) state.btcStartPrice = prices.get('BTCUSDT') || 0;
-    Object.assign(state.sleeves[sleeve], { key, attempts: 0, nextAttemptAt: 0, error: null });
+    Object.assign(state.sleeves[sleeve], { key, attempts: 0, nextAttemptAt: 0, error: null, tooSmall });
     const gross = round(grossOf(state.positions) / state.equity, 2);
     state.decisions.unshift({ sleeve, time: trDateTime(now), delayMin: Math.round((now - key) / 60000), opened, closed, resized: resized.length, costUsd: round(cost, 4), equity: round(state.equity, 3), gross });
     if (state.decisions.length > 400) state.decisions.length = 400;
@@ -495,7 +522,7 @@ function createLeveragedComboLab(deps) {
       state.snapshots.unshift({ day: new Date(key).toISOString().slice(0, 10), equity: round(state.equity, 3), btc: prices.get('BTCUSDT') });
       if (state.snapshots.length > 800) state.snapshots.length = 800;
     }
-    log(`${NAMES[sleeve]} kararı: ${opened.length} açıldı, ${closed.length} kapandı, ${resized.length} ayarlandı · büyüklük ${gross}x · kasa $${state.equity.toFixed(2)}`, 'TRADE');
+    log(`${NAMES[sleeve]} kararı: ${opened.length} açıldı, ${closed.length} kapandı, ${resized.length} ayarlandı${tooSmall.length ? `, ${tooSmall.map((x) => x.symbol).join(', ')} en küçük emrin altında kaldığı için açılmadı` : ''} · büyüklük ${gross}x · kasa $${state.equity.toFixed(2)}`, 'TRADE');
     persist();
   }
 
@@ -509,6 +536,9 @@ function createLeveragedComboLab(deps) {
       r = await fetchMany(vols.slice(0, trend.CFG.prefilterCount).map((x) => x.sym), load);
     } else r = await fetchMany(universe.filter((s) => tradable.has(s)), load);
     if (r.missing.length && !lenient) return { error: `${r.missing.length} coinin günlük mumu alınamadı` };
+    // Liste bütün ay kullanılır: uzun kesintide bile yarım veriyle kurulmaz
+    const absent = r.missing.length + [...r.got.values()].filter((d) => !d.has(last)).length;
+    if (fresh && absent > (r.got.size + r.missing.length) * cfg.maxMissing) return { error: `Ay listesi için ${absent} coinin günlük mumu eksik` };
     if (fresh) universe = trend.pickUniverse(r.got, month);
     if (!universe.length) return { error: 'Evren oluşturulamadı' };
     const btcDaily = r.got.get('BTCUSDT') || await load('BTCUSDT');
@@ -554,8 +584,8 @@ function createLeveragedComboLab(deps) {
     const rates = new Map((Array.isArray(prem) ? prem : []).map((x) => [x.symbol, num(x.lastFundingRate)]));
     const { got, missing } = await fetchMany(syms, bars4h(end));
     const absent = missing.length + [...got.values()].filter((b) => !b.has(end - H4)).length;
-    // Uzun kesintide bile en çok %10 eksik kabul edilir; yarım listeyle sepet kurulmaz
-    if (absent > (lenient ? syms.length * 0.1 : 0)) return { error: `${absent} coinin 4 saatlik mumu eksik` };
+    // Yarım listeyle sepet kurulmaz
+    if (absent > (lenient ? syms.length * cfg.maxMissing : 0)) return { error: `${absent} coinin 4 saatlik mumu eksik` };
     let crowd = new Map();
     if (cfg.crowdWeight > 0) {
       // Kesin liste karar anındaki fiyatla belirlenir; sınırdakiler de kapsansın diye biraz geniş tutulur
@@ -615,6 +645,8 @@ function createLeveragedComboLab(deps) {
     const next = (k, key, waitMs) => (state.sleeves[k].key === key ? key + DAY + waitMs : Math.max(now, state.sleeves[k].nextAttemptAt));
     const nextTrendAt = next('TREND', dayStart(now), 180000), nextBasketAt = next('SEPET', basketSlot(now), 60000);
     const errors = Object.keys(NAMES).filter((k) => state.sleeves[k].error).map((k) => `${NAMES[k]}: ${state.sleeves[k].error}`);
+    const stale = stalePrices(now);
+    if (stale.length) errors.push(`Fiyat alınamıyor (${stale.length === new Set(ps.map((p) => p.symbol)).size ? 'hiçbir coin' : stale.map((x) => x.symbol).join(', ')}), son fiyat ${trDateTime(Math.min(...stale.map((x) => x.since)))}; kasa eski fiyatla görünüyor, kâr al bakılamıyor`);
     if (state.fundingMissing) errors.push('Funding kayıtları alınamıyor; kasa henüz funding düşülmemiş hâliyle görünüyor');
     if (state.liquidatedAt) errors.unshift(`Kasa battı (${trDateTime(state.liquidatedAt)}); sistem durdu`);
     const long = grossOf(ps.filter((p) => p.qty > 0)), short = grossOf(ps.filter((p) => p.qty < 0)), ratio = (v) => (eq > 0 ? round(v / eq, 2) : 0);
@@ -622,6 +654,7 @@ function createLeveragedComboLab(deps) {
       ok: true, config: cfg, startedStr: trDateTime(state.startedAt), daysRunning: Math.floor((now - state.startedAt) / DAY),
       nextTrendAt, nextBasketAt, nextTrendStr: trDateTime(nextTrendAt), nextBasketStr: trDateTime(nextBasketAt),
       lastError: errors.length ? errors.join(' · ') : null, btc: state.btc, universe: state.universe,
+      tooSmall: Object.keys(NAMES).flatMap((k) => (state.sleeves[k].tooSmall || []).map((x) => ({ sleeve: k, ...x }))),
       stats: {
         equity: round(eq, 2), pnlUsd: round(eq - state.startBalance, 2), roiPct: round((eq / state.startBalance - 1) * 100, 2),
         peakEquity: round(state.peakEquity, 2), currentDdPct: round((1 - eq / state.peakEquity) * 100, 2), maxDdPct: round(state.maxDrawdownPct, 2),
@@ -644,7 +677,7 @@ function createLeveragedComboLab(deps) {
   /** Yuvarlanmamış hesap: ana kasa ve pozisyon tablosu için */
   const account = () => ({ started: state.startBalance > 0, liquidated: Boolean(state.liquidatedAt), settled: settled(), equity: state.equity, positions: state.positions.map((p) => ({ ...p, net: netOf(p), targetPrice: targetOf(p) })) });
 
-  return { init, start, exportState, importState, tick, account, getPublicStatus };
+  return { init, start, exportState, importState, isValidState, tick, account, getPublicStatus };
 }
 
 module.exports = { createLeveragedComboLab, pickBasket, CFG };

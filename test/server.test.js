@@ -7,7 +7,7 @@ const { runServer, wait } = require('./run_server');
 const { market } = require('./fake_market');
 const { createMainEngine } = require('../main_engine');
 
-const PASSWORD = 'deneme şifresi 1', env = { ADMIN_PASSWORD: PASSWORD };
+const PASSWORD = 'deneme şifresi 1', env = { ADMIN_PASSWORD: PASSWORD, NTFY_TOPIC: 'deneme-kanali' };
 const trade = (id, x = {}) => ({ id, time: '10:00:00', dateFullStr: '20.12.2026 10:00:00', symbol: 'AAAUSDT', side: 'LONG', entryPrice: 1, exitPrice: 1.1, durationMin: 60, mfe: 1, mae: 1, pnl: 10.79, roi: 5, exitReason: 'Sıralamadan çıktı', radarTag: '[Sepet 8+8 LONG | 14g +%5.0]', ...x });
 const backup = (x = {}) => ({ version: 'V12.0', balance: 132.38, initialBalance: 100, activePositions: [], dailyArchive: {}, history: [3, 2, 1].map((i) => trade(i)), ...x });
 const bal = (s) => Math.round(Number(s.stats.balance) * 1e6) / 1e6; // toplama sırasından gelen 1e-13'lük yuvarlama farkı sayılmaz

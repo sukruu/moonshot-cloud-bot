@@ -9,4 +9,4 @@ services:
     autoDeploy: true
     envVars:
       - key: NTFY_TOPIC
-        value: marscoin-uxzm2vyd
+        sync: false # değeri Render panelinden girilir; bu dosya herkese açık
