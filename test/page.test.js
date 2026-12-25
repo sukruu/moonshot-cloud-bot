@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const { runServer } = require('./run_server');
+const { CONFIG } = require('../main_engine');
 
 const RETIRED = ['neutral_basket', 'daily_trend', 'leveraged_combo'];
 
@@ -18,6 +19,8 @@ test('ana sayfa açılır; betiği geçerlidir ve kullandığı her öğe sayfad
   const html = await r.text();
   assert.match(html, /AÇIK POZİSYONLAR/);
   assert.doesNotMatch(html, /TREND LAB|KOMBİ|tab-btn|TÜM ZAMANLAR|dailySummary/);
+  const size = `kasanın ${CONFIG.leverage / 2} katı`; // sayfadaki kural yazısı motorun gerçek büyüklüğünü söylemeli
+  assert.ok(html.includes(`Toplamı ${size}.`) && html.includes(`En çok ${size}.`), size);
   const ids = new Set([...html.matchAll(/\bid="([\w-]+)"/g)].map((m) => m[1]));
   const scripts = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]).filter((s) => s.trim());
   assert.ok(scripts.length > 0);

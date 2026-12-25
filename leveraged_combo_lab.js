@@ -33,7 +33,7 @@ const TR_TZ = 'Europe/Istanbul';
 const CFG = Object.freeze({
   name: 'COMBO2X_NOSTOP',
   initialBalance: 100,
-  leverage: 2,             // Her parça kasanın leverage/2 = 1 katıyla çalışır
+  leverage: 2,             // Her parça kasanın leverage/2 katıyla çalışır (2 → 1 kat; canlıda main_engine.js 4 verir → 2 kat)
   trendCost: 0.001,
   basketCost: 0.0007,
   basketHourUtc: 16,
@@ -52,7 +52,6 @@ const CFG = Object.freeze({
   liquidationBuffer: 0.05, // Kasa, toplam pozisyonun %5'ine inerse borsa pozisyonları kapatırdı
   maxAttempts: 6
 });
-const LEG = CFG.leverage / 2;
 
 const SYMBOL = /^[\p{L}\p{N}_-]{2,30}$/u; // coin adı; bazıları Latin harfli değil
 const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
@@ -123,6 +122,7 @@ function pickBasket(coins, prev, end, cfg = CFG, blocked = new Set()) {
 function createLeveragedComboLab(deps) {
   const { dataDir, fetchBinance, isExcludedSymbol, onStateChanged, onTradeClosed, onDecision, onLiquidated, onTakeProfit, addMainLog } = deps;
   const cfg = Object.freeze({ ...CFG, ...deps.config }); // initialBalance 0 ise motor start(kasa) çağrılana kadar bekler
+  const leg = cfg.leverage / 2; // bir parçanın kasaya göre büyüklüğü
   const title = deps.title || '🔥 [KOMBİ 2x]';
   const clock = deps.now || (() => Date.now());
   const pause = deps.pause || ((ms) => new Promise((r) => setTimeout(r, ms)));
@@ -441,7 +441,7 @@ function createLeveragedComboLab(deps) {
     }
     for (const t of want.values()) {
       const x = state.positions.find((y) => y.sleeve === sleeve && y.symbol === t.sym), price = prices.get(t.sym);
-      const w = t.w * LEG, cur = x ? Math.abs(x.qty * price) / eq : 0;
+      const w = t.w * leg, cur = x ? Math.abs(x.qty * price) / eq : 0;
       const meta = { targetPct: round(w * 100, 2), signalPct: round(t.signalPct, 1) };
       if (x && Math.abs(w - cur) <= p.band * w) { Object.assign(x, meta); continue; }
       cost += setPosition(sleeve, t.sym, t.side * w * eq, price, meta, now);

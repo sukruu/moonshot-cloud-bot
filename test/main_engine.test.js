@@ -3,7 +3,8 @@ const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { createMainEngine, toHistoryRecord } = require('../main_engine');
+const { createMainEngine, toHistoryRecord, CONFIG } = require('../main_engine');
+const { createLeveragedComboLab } = require('../leveraged_combo_lab');
 const { DAY, T_BASKET, T_TREND, market } = require('./fake_market');
 
 const near = (a, b, eps, msg) => assert.ok(Math.abs(a - b) <= eps, `${msg || ''} ${a} ≈ ${b}`);
@@ -29,16 +30,40 @@ test('mevcut kasayla başlar: 8 long + 8 short, eski kasa değişmez', async () 
   const s = E.getStatus();
   assert.equal(s.positions.filter((p) => p.side === 'LONG').length, 8);
   assert.equal(s.positions.filter((p) => p.side === 'SHORT').length, 8);
-  near(s.positions.reduce((a, p) => a + p.notional, 0), 132.38, 0.2, 'büyüklük');
+  near(s.positions.reduce((a, p) => a + p.notional, 0), 2 * 132.38, 0.4, 'sepet kasanın 2 katı');
+  near(s.longX, 1, 0.01, 'long'); near(s.shortX, 1, 0.01, 'short');
   near(host.balance, 132.38, 1e-9, 'kapanan işlem yokken kasa');
-  near(s.equity, 132.38 - 132.38 * 0.0007, 0.01, 'açık işlemlerin masrafı kasadan düşülmüş görünür');
+  near(s.equity, 132.38 - 2 * 132.38 * 0.0007, 0.01, 'açık işlemlerin masrafı kasadan düşülmüş görünür');
   assert.equal(host.trades.length, 0);
+});
+
+test('trend açıkken o da en çok kasanın 2 katı; toplam 4 katı geçmez', async () => {
+  const { E, t } = setup(market({ btcUp: true }), T_TREND); await E.tick();
+  const part = (s, name) => s.positions.filter((p) => p.sleeve === name).reduce((a, p) => a + p.notional, 0) / s.equity, tr = part(E.getStatus(), 'Trend');
+  assert.ok(tr > 1.05 && tr <= 2.01, `trend ${tr}`);
+  t.now = T_BASKET; await E.tick();
+  const s = E.getStatus(); near(part(s, 'Sepet 8+8'), 2, 0.02, 'sepet'); assert.ok(s.grossX <= 4.05, `toplam ${s.grossX}`);
+});
+
+test('1 kat ile açılmış pozisyonlar güncellemede kaybolmaz; ilk sepet kararında 2 kata çıkar', async () => {
+  const m = market({ btcUp: false }), x = setup(m, T_BASKET), dir = fs.mkdtempSync(path.join(os.tmpdir(), 'old-'));
+  const old = createLeveragedComboLab({ dataDir: dir, fetchBinance: m.fetch(() => x.t.now), now: () => x.t.now, pause: async () => {}, config: { ...CONFIG, leverage: 2 } });
+  old.start(132.38); await old.tick();
+  assert.equal(x.E.importState(JSON.parse(JSON.stringify(old.exportState()))), true);
+  const before = x.E.getStatus(); near(before.grossX, 1, 0.01, 'eski büyüklük');
+  x.t.now += 3600000; await x.E.tick(); // karar saati değil: dokunulmaz
+  near(x.E.getStatus().grossX, 1, 0.01, 'karardan önce'); assert.equal(x.host.trades.length, 0);
+  m.jump = { UP0USDT: 1.1 }; x.t.now = T_BASKET + DAY; await x.E.tick();
+  const s = x.E.getStatus(); near(s.grossX, 2, 0.02, 'karardan sonra');
+  const kept = s.positions.filter((p) => before.positions.some((q) => q.symbol === p.symbol && q.side === p.side)); assert.ok(kept.length >= 10, `korunan ${kept.length}`);
+  for (const p of kept) { const q = before.positions.find((y) => y.symbol === p.symbol); assert.equal(p.openedAt, q.openedAt, p.symbol); near(p.targetPrice, q.targetPrice, 1e-9, `${p.symbol} kâr al fiyatı ilk alıştan`); }
+  near(s.equity, x.host.balance + s.openPnl, 1e-6, 'kasa tutuyor');
 });
 
 test('eski motordan açık kalan işlem önce kapatılır, yeni motor kalan kasayla başlar', async () => {
   const { E, host } = setup(market({ btcUp: false }), T_BASKET, { legacy: [{ pnl: -2.38 }] }); await E.tick();
   assert.equal(host.legacy.length, 0);
-  near(E.getStatus().positions.reduce((a, p) => a + p.notional, 0), 130, 0.2);
+  near(E.getStatus().positions.reduce((a, p) => a + p.notional, 0), 260, 0.4);
 });
 
 test('eski işlem kapatılamazsa yeni motor başlamaz', async () => {
@@ -67,7 +92,7 @@ test('geçmiş kaydı eski işlem tablosunun beklediği alanları taşır', asyn
   m.jump = { UP0USDT: 0.5 }; m.premium = { UP0USDT: 0.01 }; t.now = T_BASKET + DAY; await E.tick(); // yarıya düştü, funding'i pahalandı
   const x = host.trades.find((y) => y.symbol === 'UP0USDT');
   assert.ok(x, 'funding sınırını aşan coin kapanmalı');
-  assert.equal(x.side, 'LONG'); assert.equal(x.strategy, 'SEPET8'); assert.equal(x.leverage, 2);
+  assert.equal(x.side, 'LONG'); assert.equal(x.strategy, 'SEPET8'); assert.equal(x.leverage, 4);
   assert.equal(x.durationMin, 1440); assert.equal(x.entryTimeMs, T_BASKET); assert.equal(x.closeTimeMs, t.now);
   near(x.margin * x.leverage, x.notional, 0.011); near(x.roi, x.pnl / x.margin * 100, 0.2);
   near(x.pnl, x.grossPnl - x.feeUsd, 1e-6); near(x.balanceAfter, 132.38 + host.trades.slice(0, host.trades.indexOf(x) + 1).reduce((a, y) => a + y.pnl, 0), 0.006, 'işlem sonrası kasa');
@@ -92,7 +117,7 @@ test('sıfırlama: açık pozisyonlar silinir, yeni kasayla baştan karar verir'
   host.balance = 100; E.reset(100);
   assert.equal(E.getStatus().positions.length, 0); assert.equal(E.getStatus().equity, 100);
   t.now += 60000; await E.tick();
-  near(E.getStatus().positions.reduce((a, p) => a + p.notional, 0), 100, 0.2);
+  near(E.getStatus().positions.reduce((a, p) => a + p.notional, 0), 200, 0.4);
 });
 
 test('hacim listesinin başını 2 sentin altındaki coinler doldursa da en güçlü coin kaçmaz', async () => {
@@ -123,7 +148,7 @@ for (const part of ['exchangeInfo', 'ticker/24hr', 'klines', 'ticker/price', 'fu
     assert.equal(x.host.trades.length, 0);
     x.t.now += 60000; await x.E.tick();
     assert.equal(x.E.getStatus().positions.length, 16, 'yeni kasa sonraki turda kendi kararını verir');
-    near(x.E.getStatus().positions.reduce((a, p) => a + p.notional, 0), 100, 0.2);
+    near(x.E.getStatus().positions.reduce((a, p) => a + p.notional, 0), 200, 0.4);
   });
 }
 
@@ -138,8 +163,8 @@ test('eski işlemler kapatılırken yüklenen yedek silinmez', async () => {
 test('küçültülen pozisyonun ROI yüzdesi en büyük hâlinin teminatına göre hesaplanır', () => {
   const p = { sleeve: 'SEPET', symbol: 'XUSDT', qty: 1, entryPrice: 2, currentPrice: 2, openedAt: 0, closedAt: 60000, net: 1, costUsd: 0, settledAfter: 1, reason: 'x', peakNotional: 8 };
   const r = toHistoryRecord(p);
-  assert.equal(r.roi, 25); assert.equal(r.notional, 8); assert.equal(r.margin, 4);
-  assert.equal(toHistoryRecord({ ...p, peakNotional: undefined }).roi, 100, 'eski kayıtlarda eldeki miktar kullanılır');
+  assert.equal(r.roi, 50); assert.equal(r.notional, 8); assert.equal(r.margin, 2); assert.equal(r.leverage, 4);
+  assert.equal(toHistoryRecord({ ...p, peakNotional: undefined }).roi, 200, 'eski kayıtlarda eldeki miktar kullanılır');
 });
 
 test('motor pozisyonun ulaştığı en büyük tutarı saklar', async () => {
