@@ -8,7 +8,7 @@
  *  TREND (00:00 UTC / 03:00 TR): daily_trend_lab.js ile aynı kurallar. BTC 100 günlük ortalamasının
  *    üstündeyse son 30 günde yükselen büyük coinler LONG, değilse nakit. En çok kasanın 1 katı.
  *  SEPET (16:00 UTC / 19:00 TR): 14 günlük 4s Sharpe momentumuna göre en güçlü 15 coin LONG, en zayıf
- *    15 coin SHORT; oynaklığa ters ağırlık. Toplam kasanın 1 katı. STOP YOK.
+ *    15 coin SHORT; oynaklığa ters ağırlık (equalWeight: eşit pay). Toplam kasanın 1 katı. STOP YOK.
  *    takeProfit verilirse o kâra ulaşan sepet coini hemen satılır ve cooldownDays gün alınmaz (varsayılan: kapalı).
  *
  *  YÖN (00:00 UTC / 03:00 TR, varsayılan: kapalı): BTC ve ETH'de yükselirken long, düşerken short (btc_eth_direction.js).
@@ -43,6 +43,7 @@ const CFG = Object.freeze({
   sizes: Object.freeze({ TREND: 1, SEPET: 1, YON: 0 }), // her parçanın katı; 0 = kapalı
   crowdWeight: 0,          // sıralamada kalabalık puanının ağırlığı; 1 = fiyat puanı kadar
   crowdMaxAgeH: 12,        // bundan eski oran kullanılmaz
+  equalWeight: false,      // true: sepetteki her coine eşit pay; false: oynaklığa ters ağırlık
   trendCost: 0.001,
   basketCost: 0.0007,
   basketHourUtc: 16,
@@ -143,7 +144,7 @@ function pickBasket(coins, prev, end, cfg = CFG, blocked = new Set()) {
   const longs = pick(ranked, 1, new Set());
   const shorts = pick([...ranked].reverse(), -1, new Set(longs.map((x) => x.sym)));
   const weigh = (list, side) => {
-    const inv = (x) => 1 / Math.max(0.8, Math.min(4, x.atr)), total = list.reduce((a, x) => a + inv(x), 0);
+    const inv = (x) => (cfg.equalWeight ? 1 : 1 / Math.max(0.8, Math.min(4, x.atr))), total = list.reduce((a, x) => a + inv(x), 0);
     return list.map((x) => ({ sym: x.sym, side, score: x.score, ret14: x.ret14, w: 0.5 * inv(x) / total }));
   };
   return [...weigh(longs, 1), ...weigh(shorts, -1)];

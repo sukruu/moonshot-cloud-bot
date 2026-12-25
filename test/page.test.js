@@ -23,6 +23,7 @@ test('ana sayfa açılır; betiği geçerlidir ve kullandığı her öğe sayfad
   const rule = (name) => (html.match(new RegExp(`<b>${name}</b> <span class="rule-when">[\\s\\S]*?</div>`)) || [''])[0], { TREND, SEPET, YON } = CONFIG.sizes;
   assert.ok(rule('Sepet').includes(`Toplamı kasanın ${SEPET} katı.`), 'sepet'); assert.ok(rule('Trend').includes(`En çok kasanın ${TREND} katı.`), 'trend');
   assert.ok(rule('BTC/ETH yönü').includes(`En çok kasanın ${YON} katı.`), 'yön'); assert.match(rule('BTC/ETH yönü'), /düşerken short/);
+  assert.equal(CONFIG.equalWeight === true, /Her coine eşit pay/.test(rule('Sepet')), 'eşit pay kuralı');
   assert.equal(CONFIG.crowdWeight > 0, /Çoğunluğun long olduğu/.test(rule('Sepet')), 'kalabalık kuralı');
   assert.equal(TREND + SEPET + YON, CONFIG.leverage);
   const ids = new Set([...html.matchAll(/\bid="([\w-]+)"/g)].map((m) => m[1]));

@@ -56,6 +56,14 @@ test('BTC düşerken: trend nakitte, BTC short açık; kapanınca geçmişe doğ
   const x = host.trades.find((y) => y.symbol === 'BTCUSDT'); assert.equal(x.side, 'SHORT'); assert.equal(x.strategy, 'YON'); assert.equal(x.leverage, 4); assert.match(x.radarTag, /BTC\/ETH yön SHORT/); assert.equal(x.exitReason, 'Yön değişti');
 });
 
+test('ana motor sepetteki 16 coine eşit tutar koyar; eski ağırlıkla açılmış pozisyonlar ilk sepet kararında eşitlenir', async () => {
+  const spread = (E) => { const v = basket(E).map((p) => p.notional); return Math.max(...v) / Math.min(...v); }, m = market({ btcUp: false });
+  const old = createLeveragedComboLab({ dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'pay-')), fetchBinance: m.fetch(() => T_BASKET), now: () => T_BASKET, pause: async () => {}, config: { ...CONFIG, initialBalance: 100, equalWeight: false } }); await old.tick();
+  const { E, t, host } = setup(m, T_BASKET + 3600000); assert.equal(E.importState(JSON.parse(JSON.stringify(old.exportState()))), true); await E.tick();
+  assert.ok(spread(E) > 1.05, 'karardan önce dokunulmaz'); assert.equal(basket(E).length, 16);
+  t.now = T_BASKET + DAY; await E.tick(); near(spread(E), 1, 0.001, 'karardan sonra'); assert.equal(E.getStatus().lastError, null);
+});
+
 test('ana motor kalabalık oranını kullanır', async () => {
   const m = market({ btcUp: false }); m.crowd = { UP0USDT: 9 }; const { E } = setup(m, T_BASKET); await E.tick();
   assert.equal(E.getStatus().positions.some((p) => p.symbol === 'UP0USDT' && p.side === 'LONG'), false);

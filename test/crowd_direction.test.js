@@ -91,6 +91,14 @@ test('muhasebe üç bölümle de tutar; kasa batarsa hepsi kapanır', async () =
   t.now += 60000; await L.tick(); assert.ok(L.exportState().liquidatedAt); assert.equal(L.exportState().positions.length, 0);
 });
 
+// ---- Eşit pay ----
+test('eşit pay: aynı coinler seçilir, her birine aynı tutar düşer; varsayılanda oynak coine daha az', async () => {
+  const usd = (L) => of(L, 'SEPET').map((p) => Math.abs(p.qty * p.currentPrice)), spread = (v) => Math.max(...v) / Math.min(...v);
+  const a = lab(market({ btcUp: false }), T_BASKET), b = lab(market({ btcUp: false }), T_BASKET, { equalWeight: true }); await a.L.tick(); await b.L.tick();
+  assert.deepEqual(of(b.L, 'SEPET').map((p) => p.symbol).sort(), of(a.L, 'SEPET').map((p) => p.symbol).sort());
+  assert.ok(spread(usd(a.L)) > 1.05, `varsayılan ${spread(usd(a.L))}`); near(spread(usd(b.L)), 1, 1e-6, 'eşit'); near(size(of(b.L, 'SEPET')), 100, 0.2, 'toplam aynı');
+});
+
 // ---- Kalabalık ----
 test('kalabalık: herkesin long olduğu coin alınmaz, kalabalığın kaçtığı coin öne geçer', async () => {
   const m = market({ btcUp: false }), base = lab(m, T_BASKET); await base.L.tick();

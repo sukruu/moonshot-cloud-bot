@@ -5369,12 +5369,12 @@ function serveDashboardHtml() {
         <div class="sidebar-section-title">Kurallar</div>
         <div class="side-card">
           <div class="rule-list">
-            <div class="rule-row"><span class="side-icon">⚖️</span><div><b>Sepet</b> <span class="rule-when">her gün 19:00</span><div class="side-hint">Son 14 günün en güçlü 8 coininde long, en zayıf 8 coininde short. Çoğunluğun long olduğu coin sırada geriye düşer, kalabalığın uzak durduğu coin öne geçer. Toplamı kasanın 2 katı.</div></div></div>
+            <div class="rule-row"><span class="side-icon">⚖️</span><div><b>Sepet</b> <span class="rule-when">her gün 19:00</span><div class="side-hint">Son 14 günün en güçlü 8 coininde long, en zayıf 8 coininde short. Çoğunluğun long olduğu coin sırada geriye düşer, kalabalığın uzak durduğu coin öne geçer. Her coine eşit pay. Toplamı kasanın 2 katı.</div></div></div>
             <div class="rule-row"><span class="side-icon">🎯</span><div><b>Kâr al</b> <span class="rule-when">30 saniyede bir bakar</span><div class="side-hint">Sepetteki coin ilk alış fiyatına göre %60 kâra ulaşınca satılır, 7 gün yeniden alınmaz. Stop yok.</div></div></div>
             <div class="rule-row"><span class="side-icon">📈</span><div><b>Trend</b> <span class="rule-when">her gün 03:00</span><div class="side-hint">BTC 100 günlük ortalamasının üstündeyse yükselen büyük coinlerde long, altındaysa nakitte bekler. En çok kasanın 1 katı.</div></div></div>
             <div class="rule-row"><span class="side-icon">🧭</span><div><b>BTC/ETH yönü</b> <span class="rule-when">her gün 03:00</span><div class="side-hint">BTC ve ETH yükselirken long, düşerken short. Son 10-60 günün yönüne bakar. En çok kasanın 1 katı.</div></div></div>
           </div>
-          <div class="rule-warn"><b>Kârlılığı kanıtlanmış değil.</b> Geçmiş testte uzun vadede kazandırdı, ama kasa yolda %72'ye kadar eridi. Kurallar geçmişe bakılarak seçildi; asıl sınav buradaki canlı sonuç.</div>
+          <div class="rule-warn"><b>Kârlılığı kanıtlanmış değil.</b> Geçmiş testte uzun vadede kazandırdı, ama kasa yolda %76'ya kadar eridi. Kurallar geçmişe bakılarak seçildi; asıl sınav buradaki canlı sonuç.</div>
         </div>
 
         <details id="cloudVaultDetails" class="side-card" style="margin-top:10px;">

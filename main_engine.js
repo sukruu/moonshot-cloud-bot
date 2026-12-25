@@ -1,25 +1,26 @@
 /**
  * 📡 ANA MOTOR: 8 long + 8 short sepet + trend + BTC/ETH yönü (toplam en çok 4x) — yalnızca simülasyon
  *
- * Kurallar leveraged_combo_lab.js ile aynı; farkı: sepet 15+15 yerine 8+8 ve kasanın 2 katı, %60 kârda satış, sıralamada kalabalık puanı,
+ * Kurallar leveraged_combo_lab.js ile aynı; farkı: sepet 15+15 yerine 8+8 ve kasanın 2 katı, %60 kârda satış, sıralamada kalabalık puanı, her coine eşit pay,
  * trendin yanında BTC/ETH'de iki yönlü 1 katlık bölüm. Ayrı bir kasa açmaz: sayfanın mevcut kasasından devam eder ve kapanan her işlemi
  * sayfanın geçmişine yazar.
  *   kasa (kapanan işlemler) = başlangıç + geçmişe yazılan net sonuçlar
  *   gösterilen kasa         = kasa + açık pozisyonların neti
  *
- * Geçmiş test (bu kodla; mumlar gerçek, Aralık 2026 funding'i tahmini), $100'ün dönem sonu değeri ve en büyük düşüş, önceki sürümle:
- *   Şub 2021 – Haz 2024: $6105, -%55 (önceki $5947, -%65) · Tem 2024 – 24 Ara 2026: $8205, -%69 (önceki $1436, -%66)
- *   Ocak 2024'te başlasa -%72 · 8 Ekim – 24 Aralık 2026: +%32 ile +%45 arası, başlangıç saatine göre
- *   BTC'nin düştüğü 30 günlük dönemlerin %66'sı kârlı (önceki %51), yükseldiklerinin %64'ü (önceki %69)
+ * Geçmiş test (bu kodla; mumlar ve funding gerçek), $100'ün dönem sonu değeri ve en büyük düşüş, eşit paydan önceki sürümle:
+ *   Şub 2021 – Haz 2024: $15994, -%48 (önceki $6105, -%55) · Tem 2024 – 25 Ara 2026: $18180, -%73 (önceki $7892, -%69)
+ *   Ocak 2024'te başlasa -%76 · 25 Kasım – 25 Aralık 2026: -%39 (önceki -%25)
+ *   Masraf 2 katı olsa: $6152 ve $8331
  * Düşüşler 4 saatte bir ölçüldü, gerçekte biraz daha derin olabilir.
- * Kalabalık puanı 11 ölçü, %60 kuralı yaklaşık 80 sürüm denenerek seçildi: kârlılığı KANITLANMIŞ DEĞİLDİR. Canlı sonuca bakıp sık sık değiştirme.
+ * Eşit pay yaklaşık 35, kalabalık puanı 11, %60 kuralı yaklaşık 80 sürüm denenerek seçildi: kârlılığı KANITLANMIŞ DEĞİLDİR.
+ * Canlı sonuca bakıp sık sık değiştirme.
  */
 
 const { createLeveragedComboLab } = require('./leveraged_combo_lab');
 
 // candidatePool geniş: likit coin sayısı 130'u geçince dar liste, geçmiş testte alınan bazı coinleri hiç görmüyordu
 // name eski kayıtlarla aynı kalsın diye değişmez; leverage = sizes toplamı: hepsi açıkken kasanın en çok 4 katı
-const CONFIG = Object.freeze({ name: 'TAB1_8X8_2X', kTop: 8, bufferRank: 13, candidatePool: 400, initialBalance: 0, takeProfit: 0.6, crowdWeight: 1, leverage: 4, sizes: Object.freeze({ TREND: 1, SEPET: 2, YON: 1 }) });
+const CONFIG = Object.freeze({ name: 'TAB1_8X8_2X', kTop: 8, bufferRank: 13, candidatePool: 400, initialBalance: 0, takeProfit: 0.6, crowdWeight: 1, equalWeight: true, leverage: 4, sizes: Object.freeze({ TREND: 1, SEPET: 2, YON: 1 }) });
 const SLEEVES = { TREND: { strategy: 'TREND30', label: 'Trend', days: 30 }, SEPET: { strategy: 'SEPET8', label: 'Sepet 8+8', days: 14 }, YON: { strategy: 'YON', label: 'BTC/ETH yön', days: 30 } };
 
 const round = (v, d) => Number(Number(v).toFixed(d));
