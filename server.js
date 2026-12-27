@@ -98,7 +98,6 @@ let CONFIG = {
   feeRate: 0.0005,           // Binance Futures taker %0.05 (TEK YÖN)
   scanIntervalMs: 5000,      // 15dk kapalı mum motoru için 5 sn tarama (hızlı + rate-limit dostu)
   riskIntervalMs: 1000,
-  radarIntervalMs: 45000
 };
 
 // Giriş genişliği. Ajan toplantısı bunu değiştirmez.
@@ -264,13 +263,10 @@ let rollingTickerPrices = {};
 let radarMap = {};
 let logs = [];
 let startTime = Date.now();
-let btc15mTrend = "+0.00%";
-let btc15mIsGreen = true;
 let btc5mNumeric = 0;
 let btc15mNumeric = 0;
 let isScanRunning = false;
 let isRiskRunning = false;
-let isRadarRunning = false;
 let isBotActive = true;
 
 const TR_TZ = 'Europe/Istanbul';
@@ -2004,40 +2000,21 @@ async function runHistoricalDeepScan() {
 // ==========================================
 
 
-const BINANCE_SPOT_MIRRORS = [
-  'https://data-api.binance.vision',
-  'https://api.binance.com',
-  'https://api-gcp.binance.com',
-  'https://api1.binance.com',
-  'https://api2.binance.com',
-  'https://api3.binance.com',
-  'https://api4.binance.com'
-];
-
-const symbolFeed = new Map();
+const symbolFeed = new Set();
 let bookFeed = 'none';
 let lastFetchWarn = 0;
 let lastFeedError = '';
 let fapiDownUntil = 0;
 let isFapiProbing = false;
 
-const COMPACT_BOOK_SYMBOLS = [
-  'BTCUSDT','ETHUSDT','BNBUSDT','SOLUSDT','XRPUSDT','DOGEUSDT','ADAUSDT','AVAXUSDT',
-  'LINKUSDT','SUIUSDT','NEARUSDT','TAOUSDT','WIFUSDT','PEPEUSDT','APTUSDT','FETUSDT',
-  'ENAUSDT','SEIUSDT','TIAUSDT','INJUSDT','ARBUSDT','OPUSDT','FILUSDT','LTCUSDT',
-  'BCHUSDT','DOTUSDT','UNIUSDT','AAVEUSDT','RENDERUSDT','JUPUSDT','PENDLEUSDT','WLDUSDT',
-  'PYTHUSDT','ETHFIUSDT','QNTUSDT','ZECUSDT','GALAUSDT','STXUSDT','PEOPLEUSDT','TRXUSDT',
-  'TONUSDT','ORDIUSDT','HBARUSDT','ICPUSDT','ATOMUSDT','ETCUSDT','IMXUSDT','SANDUSDT'
-];
 const fapiMirrorDownUntil = new Map();
-const spotMirrorDownUntil = new Map();
 const binanceCache = new Map();
 const binanceInFlight = new Map();
 
-function noteFeed(url, source) {
+function noteFeed(url) {
   const m = String(url).match(/symbol=([A-Z0-9]+)/);
-  if (m) symbolFeed.set(m[1], source);
-  else if (String(url).includes('ticker')) bookFeed = source;
+  if (m) symbolFeed.add(m[1]);
+  else if (String(url).includes('ticker')) bookFeed = 'futures';
 }
 function warnFetch(msg) {
   const now = Date.now();
@@ -2146,29 +2123,6 @@ function usableBook(data) {
   return Array.isArray(data) && data.length > 0;
 }
 
-async function fetchCompactBook() {
-  const bases = BINANCE_SPOT_MIRRORS.slice(0, 2);
-  for (const base of bases) {
-    if ((spotMirrorDownUntil.get(base) || 0) > Date.now()) continue;
-    let chunk = COMPACT_BOOK_SYMBOLS;
-    for (let attempt = 0; attempt < 3 && chunk.length >= 8; attempt++) {
-      const q = encodeURIComponent(JSON.stringify(chunk));
-      const hit = await fetchJson(`${base}/api/v3/ticker/24hr?symbols=${q}`, 8000);
-      if (hit.banMs) {
-        spotMirrorDownUntil.set(base, Date.now() + hit.banMs);
-        break;
-      }
-      if (usableBook(hit.data)) return normalizeTickerList(hit.data);
-      if (hit.status === 400) {
-        chunk = chunk.slice(0, Math.ceil(chunk.length / 2));
-        continue;
-      }
-      break;
-    }
-  }
-  return null;
-}
-
 async function fetchBinanceRaw(relativePath) {
   const errors = [];
   const isBook = relativePath.includes('ticker/24hr') && !relativePath.includes('symbol=');
@@ -2200,7 +2154,7 @@ async function fetchBinanceRaw(relativePath) {
         allFapiBlocked = false;
         if (hit.data && (!isBook || usableBook(hit.data))) {
           fapiDownUntil = 0;
-          noteFeed(relativePath, 'futures');
+          noteFeed(relativePath);
           lastFeedError = '';
           return isBook ? normalizeTickerList(hit.data) : hit.data;
         }
@@ -2217,55 +2171,7 @@ async function fetchBinanceRaw(relativePath) {
     errors.push('fapi bekliyor');
   }
 
-  // Futures işlem/fiyat uçlarını (klines, exchangeInfo, bookTicker, ticker/price) ASLA Spot verisiyle kirletme!
-  // Spot-Futures makası (%0.3-%0.8) sahte stop-loss veya yanlış Taker sinyaline yol açar; 1sn sonra Futures tekrar denenir.
-  const allowSpotFallback =
-    relativePath.startsWith('/fapi/') && // vadeli istatistik uçlarının (/futures/data) spot karşılığı yok
-    !relativePath.includes('/fapi/v1/klines') &&
-    !relativePath.includes('/fapi/v1/exchangeInfo') &&
-    !relativePath.includes('/fapi/v1/premiumIndex') &&
-    !relativePath.includes('/fapi/v1/ticker/bookTicker') &&
-    !relativePath.includes('/fapi/v1/ticker/price');
-  if (!allowSpotFallback) {
-    lastFeedError = errors.slice(0, 4).join(', ');
-    return null;
-  }
-
-  const spotPath = relativePath.replace(/^\/fapi\/v1\//, '/api/v3/');
-  const spotHosts = BINANCE_SPOT_MIRRORS.slice(0, isBook ? 3 : 2);
-  for (const spotBase of spotHosts) {
-    if ((spotMirrorDownUntil.get(spotBase) || 0) > Date.now()) continue;
-    let path = spotPath;
-    if (isBook && !path.includes('type=')) path += (path.includes('?') ? '&' : '?') + 'type=MINI';
-    const hit = await fetchJson(spotBase + path, isBook ? 12000 : 5000);
-    if (hit.banMs) {
-      spotMirrorDownUntil.set(spotBase, Date.now() + hit.banMs);
-      errors.push(`${hostName(spotBase)} ${hit.status}`);
-      continue;
-    }
-    if (hit.status === 451) {
-      spotMirrorDownUntil.set(spotBase, Date.now() + 30 * 60 * 1000);
-      errors.push(`${hostName(spotBase)} 451`);
-      continue;
-    }
-    if (hit.data && (!isBook || usableBook(hit.data))) {
-      noteFeed(relativePath, 'spot');
-      lastFeedError = '';
-      return isBook ? normalizeTickerList(hit.data) : hit.data;
-    }
-    errors.push(`${hostName(spotBase)} ${hit.status}`);
-  }
-
-  if (isBook) {
-    const compact = await fetchCompactBook();
-    if (compact) {
-      noteFeed(relativePath, 'spot');
-      lastFeedError = '';
-      return compact;
-    }
-    errors.push('kisa liste yok');
-  }
-
+  // Vadeli veri alınamazsa spot verisi KULLANILMAZ: coin listesi, hacim ve fiyat farklıdır. Motor bekler ve yeniden dener.
   lastFeedError = errors.slice(0, 4).join(', ');
   return null;
 }
@@ -2322,49 +2228,6 @@ async function fetchBinance(url) {
 let radarList = [];
 let radarLeaderLong = new Set();
 let radarLeaderShort = new Set();
-let btcPriceHistory = [];
-async function updateRadar() {
-  if (isRadarRunning) return;
-  isRadarRunning = true;
-  try {
-    await refreshExchangeInfoFilter();
-    const tickers = await fetchBinance('/fapi/v1/ticker/24hr');
-    if (!tickers || !Array.isArray(tickers)) return;
-
-    const btcTicker = tickers.find(t => t.symbol === 'BTCUSDT');
-    if (btcTicker) {
-      const now = Date.now();
-      const p = parseFloat(btcTicker.lastPrice);
-      if (btcPriceHistory.length < 3) {
-        try {
-          const bk5 = await fetchBinance('/fapi/v1/klines?symbol=BTCUSDT&interval=5m&limit=4');
-          if (Array.isArray(bk5) && bk5.length >= 3) {
-            btcPriceHistory = bk5.map(k => ({ t: Number(k[0]) || (now - 300000), p: parseFloat(k[1]) || p }));
-          }
-        } catch (e) {}
-      }
-      btcPriceHistory.push({ t: now, p: p });
-      btcPriceHistory = btcPriceHistory.filter(x => now - x.t <= 15 * 60 * 1000);
-
-      if (btcPriceHistory.length > 0) {
-        const oldest15m = btcPriceHistory[0].p;
-        const oldest5mObj = btcPriceHistory.find(x => now - x.t <= 5 * 60 * 1000);
-        const oldest5m = oldest5mObj ? oldest5mObj.p : oldest15m;
-
-        btc15mNumeric = oldest15m > 0 ? ((p - oldest15m) / oldest15m) * 100 : 0;
-        btc5mNumeric = oldest5m > 0 ? ((p - oldest5m) / oldest5m) * 100 : 0;
-
-        const f15 = `${btc15mNumeric >= 0 ? '+' : ''}${btc15mNumeric.toFixed(2)}%`;
-        btc15mTrend = `15m: ${f15}`;
-        btc15mIsGreen = btc15mNumeric >= 0;
-      }
-    }
-  } catch (err) {
-  } finally {
-    isRadarRunning = false;
-  }
-}
-
 // ============================================================================
 // 🐋 MARSCOIN V3 ORTAK 15DK BALİNA MOTORU (CANLI BOT + GEÇMİŞ REPLAY BİREBİR AYNI!)
 // 10.4 Gün (156 işlem, 55 Saf Kripto Futures) Gerçek Portföy Testi: +$41.96 (+%42 ROI) | LONG +$31.92 | SHORT +$10.05
@@ -4537,7 +4400,6 @@ function getStats(dailyListOverride = null) {
   const engine = mainEngine.getStatus();
   const equity = balance + engine.openPnl;
   const peak = getPeakBalance();
-  const ddPct = peak > 0 ? (((peak - balance) / peak) * 100).toFixed(1) : "0.0";
 
   const profitFactor = allTime ? allTime.pf.toFixed(2) : '0.00';
   const avgWinUsd = allTime ? allTime.avgWinUsd.toFixed(2) : '0.00';
@@ -4562,7 +4424,7 @@ function getStats(dailyListOverride = null) {
     equityPnl: (equity - initBal).toFixed(2),
     equityRoi: ((equity / initBal - 1) * 100).toFixed(2),
     peakBalance: peak.toFixed(2),
-    drawdownPct: ddPct,
+    drawdownPct: engine.ddPct.toFixed(1), // motorun kendi zirvesine göre, açık işlemler dahil
     mode: DYNAMIC.mode || 'HIZLI_VUR_KAC',
     circuit: circuitOn,
     liveSlots: CONFIG.maxSlots,
@@ -4593,9 +4455,7 @@ function getStats(dailyListOverride = null) {
     worstDayDate: worstDay ? worstDay.day : '-',
     botActive: !engine.stopped,
     activeCount: engine.positions.length + activePositions.length,
-    uptimeMin: Math.floor((Date.now() - startTime) / 60000),
-    btcTrend: btc15mTrend,
-    btcIsGreen: btc15mIsGreen
+    uptimeMin: Math.floor((Date.now() - startTime) / 60000)
   };
 }
 
@@ -5269,6 +5129,8 @@ function serveDashboardHtml() {
               <span class="side-label" id="stTodaySub">–</span>
             </div>
           </div>
+          <div class="kv" style="margin-top:10px;"><span>Zirveden düşüş</span><span class="side-val" id="enDd">–</span></div>
+          <div class="side-hint" id="enDdWhy"></div>
         </div>
 
         <div class="sidebar-section-title">Şu an elde ne var</div>
@@ -5682,6 +5544,8 @@ function serveDashboardHtml() {
         setEl('posCount', en.positions.length ? en.positions.length + ' pozisyon' : 'pozisyon yok');
         setEl('stTodayPnl', money(todayPnl), tone(todayPnl));
         setEl('stTodaySub', st.todayTrades ? st.todayTrades + ' işlem, ' + st.todayWins + ' kârlı' : 'işlem kapanmadı');
+        setEl('enDd', waiting ? '–' : '%' + en.ddPct.toFixed(1) + ' · en çok %' + en.maxDdPct.toFixed(1));
+        setEl('enDdWhy', waiting || !en.started ? '' : en.startedStr.slice(0, 10) + ' tarihinden beri, açık işlemler dahil.');
         const problem = waiting ? 'Bulut yedeği okunamadı, motor bekliyor. Yeniden deneniyor; kasa ve geçmiş yedek gelince görünecek.' + (data.cloudVault.lastError ? ' (' + data.cloudVault.lastError + ')' : '') : en.lastError;
         setEl('enError', problem || '');
         document.getElementById('enError').style.display = problem ? 'block' : 'none';
@@ -6143,14 +6007,33 @@ function renderLogs(rows) {
   }).join('');
 }
 
+/** Binance'in vadeli adreslerine ve sepetin kullandığı long/short oranına ulaşılıyor mu? */
+async function connectionTest() {
+  const mirrorTests = [];
+  const probes = [['fapi', '/fapi/v1/ping'], ['oran', '/futures/data/globalLongShortAccountRatio?symbol=BTCUSDT&period=5m&limit=1']];
+  for (const [type, probe] of probes) for (const mirror of BINANCE_FAPI_MIRRORS) {
+    const t0 = Date.now();
+    try {
+      const res = await fetchWithTimeout(mirror + probe, {}, 4000);
+      mirrorTests.push({ type, mirror, status: res.status, ok: res.ok, ms: Date.now() - t0 });
+    } catch (e) {
+      mirrorTests.push({ type, mirror, error: e.name === 'AbortError' ? 'TIMEOUT' : e.message, ms: Date.now() - t0 });
+    }
+  }
+  return { fapiDownUntil: fapiDownUntil ? new Date(fapiDownUntil).toISOString() : 0, bookFeed, futuresSymbols: symbolFeed.size, mirrorTests };
+}
+let connectionTestRun = { at: 0, result: null };
+
+const MAX_BODY_BYTES = 5 * 1024 * 1024;
 function parseJsonBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = []; // harf iki parçaya bölünebilir: metne en sonda çevrilir
     let size = 0;
     req.on('data', chunk => {
-      chunks.push(chunk);
       size += chunk.length;
-      if (size > 5 * 1024 * 1024) req.destroy();
+      if (size <= MAX_BODY_BYTES) { chunks.push(chunk); return; }
+      chunks.length = 0; // gerisi okunur ama saklanmaz; böylece yanıt karşıya ulaşır
+      reject(Object.assign(new Error('İstek çok büyük (en çok 5 MB)'), { status: 413 }));
     });
     req.on('end', () => {
       try {
@@ -6220,70 +6103,11 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (pathname === '/api/test-fetch') {
-    const mirrorTests = [];
-    const futuresTests = [['fapi', '/fapi/v1/ping'], ['oran', '/futures/data/globalLongShortAccountRatio?symbol=BTCUSDT&period=5m&limit=1']];
-    for (const [type, probe] of futuresTests) for (const m of BINANCE_FAPI_MIRRORS) {
-      const t0 = Date.now();
-      try {
-        const c = new AbortController();
-        const tid = setTimeout(() => c.abort(), 4000);
-        const res = await fetch(m + probe, { signal: c.signal });
-        clearTimeout(tid);
-        mirrorTests.push({ type, mirror: m, status: res.status, ok: res.ok, ms: Date.now() - t0 });
-      } catch (e) {
-        mirrorTests.push({ type, mirror: m, error: e.name === 'AbortError' ? 'TIMEOUT' : e.message, ms: Date.now() - t0 });
-      }
-    }
-    for (const m of BINANCE_SPOT_MIRRORS) {
-      const t0 = Date.now();
-      try {
-        const c = new AbortController();
-        const tid = setTimeout(() => c.abort(), 4000);
-        const res = await fetch(`${m}/api/v3/ping`, {
-          signal: c.signal,
-          headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36' }
-        });
-        clearTimeout(tid);
-        const text = await res.text();
-        mirrorTests.push({ type: 'spot', mirror: m, status: res.status, ok: res.ok, ms: Date.now() - t0, body: text.slice(0, 150) });
-      } catch (e) {
-        mirrorTests.push({ type: 'spot', mirror: m, error: e.name === 'AbortError' ? 'TIMEOUT' : e.message, ms: Date.now() - t0 });
-      }
-    }
-
-    const results = {
-      fapiDownUntil: fapiDownUntil ? new Date(fapiDownUntil).toISOString() : 0,
-      bookFeed,
-      futuresSymbols: [...symbolFeed.values()].filter(v => v === 'futures').length,
-      spotSymbols: [...symbolFeed.values()].filter(v => v === 'spot').length,
-      activeSlots: `${activePositions.length}/${CONFIG.maxSlots}`,
-      mirrorTests,
-      positions: {}
-    };
-    for (const p of activePositions) {
-      try {
-        const t0 = Date.now();
-        const pData = await fetchBinance(`/fapi/v1/ticker/price?symbol=${p.symbol}`);
-        results.positions[p.symbol] = {
-          entry: p.entryPrice,
-          current: p.currentPrice,
-          side: p.side,
-          mfe: p.mfe,
-          pnl: p.pnl,
-          roi: p.roi,
-          stopPrice: p.stopPrice,
-          pData: pData,
-          ms: Date.now() - t0
-        };
-      } catch (err) {
-        results.positions[p.symbol] = { error: err.message };
-      }
-    }
-    results._isRiskRunning = isRiskRunning;
-    results._moonPct = CONFIG.moonPct;
-    results._tp1Pct = CONFIG.tp1Pct;
+    // Herkese açık: üst üste çağrılsa da dışarıya dakikada en çok bir kez istek gider
+    if (Date.now() - connectionTestRun.at > 60000) connectionTestRun = { at: Date.now(), result: connectionTest() };
+    const result = await connectionTestRun.result;
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(results, null, 2));
+    res.end(JSON.stringify(result, null, 2));
     return;
   }
 
@@ -6335,8 +6159,7 @@ const server = http.createServer(async (req, res) => {
       cloudVault: getCloudVaultPublicState(),
       feed: {
         book: bookFeed,
-        futuresSymbols: [...symbolFeed.values()].filter(v => v === 'futures').length,
-        spotSymbols: [...symbolFeed.values()].filter(v => v === 'spot').length,
+        futuresSymbols: symbolFeed.size,
         fapiBlockedForMin: Math.max(0, Math.round((fapiDownUntil - Date.now()) / 60000))
       }
     }));
@@ -6410,7 +6233,7 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ ok: false, error: problem }));
       return;
     } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.writeHead(err.status || 500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: false, error: err.message }));
       return;
     }
@@ -6496,7 +6319,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true, whatsapp: getWhatsAppPublicState() }));
     } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.writeHead(err.status || 500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: false, error: err.message }));
     }
     return;
@@ -6649,8 +6472,6 @@ const server = http.createServer(async (req, res) => {
   server.listen(PORT, () => {
     addLog(`🌐 Web Sunucusu hazır: http://localhost:${PORT}`);
     addLog(`🚀 Moonshot 7/24 Bulut Test Laboratuvarı Başlatıldı! (Bakiye: $${balance.toFixed(2)} | 8 long + 8 short + trend + BTC/ETH yönü)`);
-    updateRadar();
-    setInterval(updateRadar, CONFIG.radarIntervalMs);
     const tickMain = () => cloudVaultState.restorePending ? null : mainEngine.tick().catch(e => addLog(`8+8 motoru hatası: ${e.message}`, 'WARN'));
     setTimeout(tickMain, 30000);
     setInterval(tickMain, 30000);

@@ -10,7 +10,7 @@ const freePort = () => new Promise((r) => { const s = net.createServer().listen(
 
 const OFFLINE = "global.fetch = async () => { throw new Error('test: ağ kapalı'); };";
 // Sahte Binance + sahte GitHub Gist (gist.json). gist_kapali dosyası varken Gist 503 döner, gist_yavas varken yazma bekler,
-// gist_hata varken yazma 502 alır. Yazma tek hamledir: test yarım dosya okumaz. Bekleme süreleri 50 (HIZ verilirse o) kat kısalır.
+// gist_hata varken yazma 502 alır; liste_yok varken vadeli hacim listesi alınamaz (spot listesi çalışır). Yazma tek hamledir: test yarım dosya okumaz. Bekleme süreleri 50 (HIZ verilirse o) kat kısalır.
 const ONLINE = `
 const fs = require('fs'), { market } = require('./fake_market');
 for (const k of ['setTimeout', 'setInterval']) { const real = global[k]; global[k] = (f, ms, ...a) => real(f, ms >= 250 ? ms / (Number(process.env.HIZ) || 50) : ms, ...a); }
@@ -26,6 +26,9 @@ global.fetch = async (url, o = {}) => {
     return json({ files: { 'moonshot_state.json': { content: fs.readFileSync('gist.json', 'utf8') } } });
   }
   if (url.includes('ntfy')) { fs.appendFileSync('bildirim.txt', String(o.body).replace(/\\n/g, ' ') + '\\n'); return json({}); }
+  fs.appendFileSync('istekler.txt', url + '\\n');
+  if (fs.existsSync('liste_yok') && url.includes('/fapi/v1/ticker/24hr')) return json({}, 503);
+  if (url.includes('/api/v3/ticker/24hr')) return json(await binance('/fapi/v1/ticker/24hr'));
   if (url.includes('/fapi/') || url.includes('/futures/data/')) return json(await binance(url));
   throw new Error('test: ağ kapalı');
 };`;
@@ -50,6 +53,8 @@ async function runServer(t, { files = {}, gist = null, gistDown = false, env = {
     gist: () => JSON.parse(fs.readFileSync(gistFile, 'utf8')),
     sent: () => fs.readFileSync(path.join(dir, 'bildirim.txt'), 'utf8').trim().split('\n'),
     setGistDown: (v) => (v ? fs.writeFileSync(downFile, '') : fs.rmSync(downFile, { force: true })),
+    /** Sunucunun Binance'e yaptığı istekler */
+    requests: () => { try { return fs.readFileSync(path.join(dir, 'istekler.txt'), 'utf8').trim().split('\n'); } catch (e) { return []; } },
     /** Sahte Gist'i yavaşlatır ('gist_yavas') ya da yazmayı bozar ('gist_hata') */
     flag: (name, v) => (v ? fs.writeFileSync(path.join(dir, name), '') : fs.rmSync(path.join(dir, name), { force: true })),
     status: async () => (await fetch(`${s.url}/api/status`)).json(),

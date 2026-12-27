@@ -126,3 +126,37 @@ test('kâr al satışı geçmişe yazılır, telefona bildirilir ve sayfada kura
   const msg = s.sent().filter((l) => l.includes(p.symbol)); assert.equal(msg.length, 1); assert.match(msg[0], /Kâr al \+%60/);
   const html = await (await fetch(s.url + '/')).text(); assert.match(html, /🎯 Kâr al %60/, 'geçmiş tablosu'); assert.match(html, /<b>Kâr al<\/b>/, 'kurallar');
 });
+
+test('bağlantı testi üst üste çağrılınca dışarıya yeniden istek yapmaz', async (t) => {
+  const s = await runServer(t, { gist: backup(), env }), ask = async () => (await fetch(s.url + '/api/test-fetch')).json();
+  const count = () => s.requests().filter((u) => u.includes('symbol=BTCUSDT&period=5m')).length;
+  const before = count(), [a, b] = await Promise.all([ask(), ask()]), c = await ask();
+  assert.deepEqual([b.mirrorTests, c.mirrorTests], [a.mirrorTests, a.mirrorTests]);
+  assert.ok(count() - before <= 3, 'tek deneme: iki adres, motorun kendi isteği'); // eskiden 6
+});
+
+test('vadeli hacim listesi alınamazsa spot listesi kullanılmaz; sepet kurulmaz ve nedeni yazar', async (t) => {
+  const s = await runServer(t, { gist: backup(), env, files: { liste_yok: '' } });
+  const x = await s.until((q) => /Hacim|hacim|liste/.test(q.engine.lastError || ''), 'liste uyarısı');
+  assert.equal(x.engine.positions.length, 0);
+  assert.deepEqual(s.requests().filter((u) => u.includes('/api/v3/')), []);
+});
+
+test('eski 15 dakikalık motorun fiyat taraması çalışmaz', async (t) => {
+  const s = await runServer(t, { gist: backup(), env });
+  await s.until((x) => x.engine.positions.length > 0, 'ilk kararlar');
+  assert.deepEqual(s.requests().filter((u) => u.includes('interval=5m')), []);
+});
+
+test('5 MB üstündeki istek askıda kalmaz, nedeni söylenir', async (t) => {
+  const s = await runServer(t, { env }), r = await s.post('/api/whatsapp-config', { x: 'a'.repeat(6 * 1024 * 1024) }, PASSWORD);
+  assert.equal(r.status, 413);
+  assert.match((await r.json()).error, /5 MB/);
+});
+
+test('durum yanıtındaki düşüş, bu motorun açık işlemler dahil kendi zirvesine göredir', async (t) => {
+  const s = await runServer(t, { gist: backup(), env }), x = await s.until((q) => q.engine.positions.length > 0, 'ilk kararlar'); // masraf kadar düşüş var
+  assert.ok(x.engine.ddPct > 0 && x.engine.ddPct < 5, 'düşüş ' + x.engine.ddPct);
+  assert.ok(x.engine.maxDdPct >= x.engine.ddPct);
+  assert.equal(x.stats.drawdownPct, x.engine.ddPct.toFixed(1));
+});

@@ -26,6 +26,7 @@ test('ana sayfa açılır; betiği geçerlidir ve kullandığı her öğe sayfad
   assert.equal(CONFIG.equalWeight === true, /Her coine eşit pay/.test(rule('Sepet')), 'eşit pay kuralı');
   assert.equal(CONFIG.crowdWeight > 0, /Çoğunluğun long olduğu/.test(rule('Sepet')), 'kalabalık kuralı');
   assert.equal(TREND + SEPET + YON, CONFIG.leverage);
+  assert.match(html, /Zirveden düşüş[\s\S]{0,80}id="enDd"/, 'motorun kendi düşüşü');
   const ids = new Set([...html.matchAll(/\bid="([\w-]+)"/g)].map((m) => m[1]));
   const scripts = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]).filter((s) => s.trim());
   assert.ok(scripts.length > 0);

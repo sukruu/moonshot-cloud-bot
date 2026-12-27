@@ -80,6 +80,7 @@ function createMainEngine({ host, ...deps }) {
     const empty = !a.started && !(host.getBalance() > 0);
     return {
       started: a.started, equity: a.started ? a.equity : host.getBalance(), openPnl: a.positions.reduce((t, p) => t + p.net, 0),
+      ddPct: a.started ? s.stats.currentDdPct : 0, maxDdPct: s.stats.maxDdPct, // bu motorun kendi zirvesinden düşüş, açık işlemler dahil
       grossX: s.stats.grossX, longX: s.stats.longX, shortX: s.stats.shortX, btc: s.btc, stopped: a.liquidated || empty,
       nextTrendAt: s.nextTrendAt, nextBasketAt: s.nextBasketAt, nextTrendStr: s.nextTrendStr, nextBasketStr: s.nextBasketStr, lastError: empty ? 'Kasa boş: motor başlamıyor. Devam etmek için Sıfırla düğmesini kullan.' : s.lastError,
       tooSmall: s.tooSmall, startedStr: s.startedStr, costUsd: s.stats.totalCostUsd, fundingUsd: s.stats.totalFundingUsd,
