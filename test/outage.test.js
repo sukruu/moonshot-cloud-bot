@@ -110,3 +110,16 @@ test('sınırın üstündeki emirler aynen yapılır', async () => {
   const list = (L) => L.exportState().positions.map((p) => [p.symbol, p.qty]);
   assert.deepEqual(list(y.L), list(x.L)); assert.deepEqual(y.L.getPublicStatus().tooSmall, []);
 });
+
+// ---- Saatte bir funding ödeyen coin ----
+test('saatte bir ödenen funding 4 saatlik tutarıyla değerlendirilir; 8 saatte bir ödeyen aynı oranla alınır', async () => {
+  const picks = async (interval) => { const m = market({ btcUp: false }); m.premium = { UP0USDT: 0.0003 }; m.interval = { UP0USDT: interval }; const { L } = lab(m, T_BASKET); await L.tick(); return of(L, 'SEPET').map((p) => p.symbol); };
+  const hourly = await picks(1), eight = await picks(8), four = await picks(4);
+  assert.equal(hourly.includes('UP0USDT'), false, '4 saatte %0,12: alınmaz'); assert.equal(hourly.length, 16, 'yerine sıradaki girer');
+  assert.ok(eight.includes('UP0USDT')); assert.ok(four.includes('UP0USDT'));
+});
+
+test('ödeme aralıkları alınamazsa sepet yine kurulur, uyarı yazılır', async () => {
+  const m = market({ btcUp: false }); m.down.add('fundingInfo'); const { L } = lab(m, T_BASKET); await L.tick();
+  assert.equal(of(L, 'SEPET').length, 16); assert.ok(L.getPublicStatus().logs.some((l) => l.type === 'WARN' && /funding aralık/i.test(l.msg)));
+});

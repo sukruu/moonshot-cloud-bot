@@ -7,12 +7,10 @@
  *   kasa (kapanan işlemler) = başlangıç + geçmişe yazılan net sonuçlar
  *   gösterilen kasa         = kasa + açık pozisyonların neti
  *
- * Geçmiş test (bu kodla; mumlar ve funding gerçek), $100'ün dönem sonu değeri ve en büyük düşüş, eşit paydan önceki sürümle:
- *   Şub 2021 – Haz 2024: $15994, -%48 (önceki $6105, -%55) · Tem 2024 – 25 Ara 2026: $18180, -%73 (önceki $7892, -%69)
- *   Ocak 2024'te başlasa -%76 · 25 Kasım – 25 Aralık 2026: -%39 (önceki -%25)
- *   Masraf 2 katı olsa: $6152 ve $8331
- * Yukarıdaki sonuçlarda en küçük emir kuralı yok. Kasa $131 iken kuralla: son 5 ay $423 yerine $420, son 12 ay $1530 yerine $1492.
- * Düşüşler 4 saatte bir ölçüldü, gerçekte biraz daha derin olabilir.
+ * Geçmiş test (bu kodla; mumlar, funding, long/short oranı ve en küçük emir kuralı gerçek), $100'ün 25 Aralık 2024 – 25 Aralık 2026 sonu değeri:
+ *   karar saatine göre $3.500 – $65.800, ortancası $5.600; en büyük düşüş -%51 ile -%59. Eylül 2025 sonuna kadar neredeyse yerinde saydı ($105 – $116).
+ *   Masraf 2 katı olsa üçte bir daha az. En iyi 20 gün çıkınca $290 – $370. 2024'te düşüş -%66 ile -%74.
+ * Daha eski notlardaki yüksek rakamlar eksik long/short verisiyle hesaplanmıştı. Düşüşler 4 saatte bir ölçüldü, gerçekte biraz daha derin olabilir.
  * Eşit pay yaklaşık 35, kalabalık puanı 11, %60 kuralı yaklaşık 80 sürüm denenerek seçildi: kârlılığı KANITLANMIŞ DEĞİLDİR.
  * Canlı sonuca bakıp sık sık değiştirme.
  */

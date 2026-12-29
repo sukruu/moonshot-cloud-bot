@@ -1196,11 +1196,56 @@ async function restoreFromCloudVault() {
   }
 }
 
+/** Kasayı verilen tutarla baştan başlatır: kayıtlar, açık işlemler ve günlük arşiv silinir, bulut yedeğine yazılır */
+function resetAll(amt) {
+  cloudVaultState.restorePending = false;
+  resetEpoch = Date.now();
+  balance = (!isNaN(amt) && amt > 0) ? amt : (CONFIG.initialBalance || 100.0);
+  CONFIG.initialBalance = balance;
+  activePositions = [];
+  history = [];
+  coinLossCount = {};
+  coinCooldowns = {};
+  dailyArchive = {};
+  randomOpen = [];
+  randomClosed = [];
+  dayBanLogged.clear();
+  barScanState.clear();
+  shadowDedupMap.clear();
+  if (global.whaleEvaluatedCandles) global.whaleEvaluatedCandles.clear();
+  DYNAMIC.mode = 'MARSCOIN_15M_WHALE';
+  DYNAMIC.vol3hMin = 0.8;
+  DYNAMIC.candidateSlice = 220;
+  circuitOn = false;
+  circuitRecoveryArmed = false;
+  isBotActive = true;
+  CONFIG.maxSlots = userRisk.maxSlots;
+  CONFIG.marginPerTrade = userRisk.marginPerTrade;
+  try {
+    fs.writeFileSync(HISTORY_FILE, '[]', 'utf8');
+    rewriteCsvFile();
+  } catch (e) {}
+  try { resetCourtSession(); } catch (e) {}
+  mainEngine.reset(balance);
+  scheduleCloudBackup(true, true);
+  addLog(`🧹 Bakiye $${balance.toFixed(2)} olarak ve işlem geçmişi tamamen sıfırlandı.`, 'RESET');
+}
+
+// 🧹 Kullanıcının istediği temiz başlangıç (29.12.2026): bundan önce başlamış dönemin kaydıyla açılırsa kasa bir kez $100 olur.
+// Sıfırlama resetEpoch'u ve motorun başlangıcını ileri aldığı için yeniden başlatmada tekrarlanmaz.
+const FRESH_START_AT = Date.parse('2026-12-29T00:00:00Z');
+function freshStartOnce() {
+  const run = mainEngine.exportState();
+  if (cloudVaultState.restorePending || resetEpoch >= FRESH_START_AT || !(run.startBalance > 0) || run.startedAt >= FRESH_START_AT) return;
+  resetAll(100);
+}
+
 /** Yedek okunana ya da kullanıcı kasayı sıfırlayana kadar dener (5 sn'den başlayıp en çok dakikada bir) */
 async function keepRestoring() {
   for (let waitMs = 5000; cloudVaultState.restorePending; waitMs = Math.min(60000, waitMs * 2)) {
     await new Promise(r => setTimeout(r, waitMs));
     if (cloudVaultState.restorePending) await restoreFromCloudVault();
+    freshStartOnce();
   }
 }
 
@@ -2026,6 +2071,9 @@ function warnFetch(msg) {
 function getCachePolicy(relativePath) {
   if (relativePath.includes('exchangeInfo')) {
     return { ttlMs: 6 * 60 * 60 * 1000, staleMs: 24 * 60 * 60 * 1000 };
+  }
+  if (relativePath.includes('fundingInfo')) {
+    return { ttlMs: 5 * 60 * 1000, staleMs: 6 * 60 * 60 * 1000 }; // ödeme aralıkları seyrek değişir
   }
   if (relativePath.includes('premiumIndex')) {
     return { ttlMs: 5 * 60 * 1000, staleMs: 30 * 60 * 1000 }; // V11.7 Funding Squeeze Kalkanı (tek toplu çağrı, 5 dk cache)
@@ -6254,38 +6302,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (pathname === '/api/reset-balance') {
-    cloudVaultState.restorePending = false;
-    resetEpoch = Date.now();
-    const amt = parseFloat(parsedUrl.searchParams.get('amount'));
-    balance = (!isNaN(amt) && amt > 0) ? amt : (CONFIG.initialBalance || 100.0);
-    CONFIG.initialBalance = balance;
-    activePositions = [];
-    history = [];
-    coinLossCount = {};
-    coinCooldowns = {};
-    dailyArchive = {};
-    randomOpen = [];
-    randomClosed = [];
-    dayBanLogged.clear();
-    barScanState.clear();
-    shadowDedupMap.clear();
-    if (global.whaleEvaluatedCandles) global.whaleEvaluatedCandles.clear();
-    DYNAMIC.mode = 'MARSCOIN_15M_WHALE';
-    DYNAMIC.vol3hMin = 0.8;
-    DYNAMIC.candidateSlice = 220;
-    circuitOn = false;
-    circuitRecoveryArmed = false;
-    isBotActive = true;
-    CONFIG.maxSlots = userRisk.maxSlots;
-    CONFIG.marginPerTrade = userRisk.marginPerTrade;
-    try {
-      fs.writeFileSync(HISTORY_FILE, '[]', 'utf8');
-      rewriteCsvFile();
-    } catch (e) {}
-    try { resetCourtSession(); } catch (e) {}
-    mainEngine.reset(balance);
-    scheduleCloudBackup(true, true);
-    addLog(`🧹 Bakiye $${balance.toFixed(2)} olarak ve işlem geçmişi tamamen sıfırlandı.`, 'RESET');
+    resetAll(parseFloat(parsedUrl.searchParams.get('amount')));
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: true, balance, resetEpoch }));
     return;
@@ -6468,6 +6485,7 @@ const server = http.createServer(async (req, res) => {
 (async () => {
   initStorage();
   await restoreFromCloudVault();
+  freshStartOnce();
   keepRestoring();
   server.listen(PORT, () => {
     addLog(`🌐 Web Sunucusu hazır: http://localhost:${PORT}`);

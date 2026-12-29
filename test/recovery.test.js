@@ -106,3 +106,28 @@ test('küçük kaldığı için açılmayan BTC/ETH ekranda nedeniyle yazar', as
   const page = browser(await (await fetch(s.url + '/')).text(), () => ({ ok: true, json: async () => data })); await wait(20);
   assert.match(page.text('enDir'), /^ETH long$/); assert.match(page.text('enDirWhy'), /BTC.*\$7\.50.*\$50/);
 });
+
+// ---- 29.12.2026: kasa bir kez $100'den yeniden başlar ----
+const oldRun = async () => ({ ...(await engineState()), startedAt: Date.parse('2026-12-24T20:38:00Z') });
+
+test('eski dönemin yedeğiyle açılınca kasa bir kez $100 olur, kayıtlar ve açık işlemler temizlenir, motor yeniden karar verir', async (t) => {
+  const s = await runServer(t, { gist: backup({ mainEngine: await oldRun() }) }), x = await s.until((y) => y.engine.positions.length === 18 && y.cloudVault.pushCount > 0, 'temiz başlangıç');
+  assert.ok(Math.abs(x.stats.balance - 100) < 1e-6, String(x.stats.balance)); assert.equal(x.history.length, 0); assert.ok(x.resetEpoch > 0);
+  await s.until(() => s.gist().mainEngine.positions.length === 18, 'yeni yedek'); const g = s.gist();
+  assert.equal(g.history.length, 0); assert.equal(g.mainEngine.startBalance, 100); assert.ok(g.mainEngine.startedAt > Date.now() - 60000 * 60); assert.ok(g.mainEngine.positions.every((p) => p.openedAt > g.mainEngine.startedAt - 1));
+  // aynı yedekle yeniden açılış: ikinci kez sıfırlamaz
+  g.history = [trade(1)]; g.balance = 110; const again = await runServer(t, { gist: g }), z = await again.status();
+  assert.equal(z.history.length, 1); assert.ok(Math.abs(z.stats.balance - g.mainEngine.cash) < 1); assert.equal(z.resetEpoch, g.resetEpoch); assert.equal(z.engine.positions.length, 18);
+});
+
+test('yedek geç okunursa sıfırlama da okunduktan sonra yapılır; yedek okunmadan üstüne yazılmaz', async (t) => {
+  const old = backup({ mainEngine: await oldRun() }), s = await runServer(t, { gist: old, gistDown: true }); await wait(1500);
+  assert.equal((await s.status()).cloudVault.restorePending, true); assert.equal(s.gist().history.length, 1);
+  s.setGistDown(false); const x = await s.until((y) => !y.cloudVault.restorePending && y.engine.positions.length === 18 && y.history.length === 0, 'geç sıfırlama'); assert.ok(Math.abs(x.stats.balance - 100) < 1e-6);
+});
+
+test('sıfırlamadan sonra elle yüklenen eski yedek, yeniden açılışta silinmez', async (t) => {
+  const old = backup({ mainEngine: await oldRun() }), s = await runServer(t, { gist: old, env }); await s.until((y) => y.resetEpoch > 0, 'sıfırlama');
+  assert.equal((await s.post('/api/import-backup', old, PASSWORD)).status, 200); await s.until(() => s.gist().resetEpoch > 0 && s.gist().history.length === 1, 'yedeğe yazılması');
+  const again = await runServer(t, { gist: s.gist(), env }), x = await again.status(); assert.equal(x.history.length, 1); assert.equal(x.engine.positions.length, 18);
+});

@@ -581,7 +581,10 @@ function createLeveragedComboLab(deps) {
     const syms = [...new Set([...cands, ...[...prev.keys()].filter((s) => tradable.has(s))])];
     const prem = await fetchBinance('/fapi/v1/premiumIndex');
     if (!Array.isArray(prem) && !lenient) return { error: 'Funding oranları alınamadı' };
-    const rates = new Map((Array.isArray(prem) ? prem : []).map((x) => [x.symbol, num(x.lastFundingRate)]));
+    // Oran tek ödeme içindir; 4 saatten sık ödeyen coinde 4 saatlik tutara çevrilir (geçmiş test de 4 saatlik toplama bakar)
+    const info = await fetchBinance('/fapi/v1/fundingInfo'), hours = new Map((Array.isArray(info) ? info : []).map((x) => [x.symbol, num(x.fundingIntervalHours)]));
+    if (!hours.size) log('Sepet: funding aralıkları alınamadı; saatte bir ödeyen coinler ayırt edilemiyor', 'WARN');
+    const rates = new Map((Array.isArray(prem) ? prem : []).map((x) => [x.symbol, num(x.lastFundingRate) * Math.max(1, 4 / (hours.get(x.symbol) || 8))]));
     const { got, missing } = await fetchMany(syms, bars4h(end));
     const absent = missing.length + [...got.values()].filter((b) => !b.has(end - H4)).length;
     // Yarım listeyle sepet kurulmaz
